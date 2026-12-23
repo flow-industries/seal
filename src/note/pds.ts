@@ -113,7 +113,10 @@ const xrpcError = z.object({ error: z.string() });
  * ciphertext. The host is resolved once and again after it refuses or can't
  * be reached, since an account can move.
  */
-export function publicVault(did: string, options: PdsOptions = {}): VaultReader {
+export function publicVault(
+  did: string,
+  options: PdsOptions = {},
+): VaultReader {
   const fetcher = fetcherOf(options);
   let host: Promise<string> | undefined;
   async function query(

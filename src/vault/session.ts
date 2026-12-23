@@ -14,7 +14,6 @@ import {
   type CryptoContext,
   decrypt,
   encrypt,
-  createRecoveryFile as generateRecoveryFile,
   parseEnvelope,
 } from "../crypto/index.ts";
 import { repairMovedNoteLinks } from "../links/rename.ts";
@@ -2762,17 +2761,6 @@ export class VaultSession {
       const note = this.indexedSummaries.get(hit.id);
       return note ? [{ ...note, line: hit.line }] : [];
     });
-  }
-  async createRecoveryFile() {
-    if (!this.key) throw new Error("Vault locked");
-    const generation = this.generation;
-    const file = await generateRecoveryFile(
-      this.key,
-      this.context("recovery", "vault-key-v1"),
-    );
-    if (!this.key || generation !== this.generation)
-      throw new Error("Vault locked");
-    return file;
   }
   lock(): void {
     this.generation++;

@@ -11,9 +11,7 @@ export const ACCESS_SLOTS = 16;
 export const accessSlotSchema = z
   .object({ keyId: encoded32, wrapped: encoded112 })
   .strict();
-export const accessSlotsSchema = z
-  .array(accessSlotSchema)
-  .length(ACCESS_SLOTS);
+export const accessSlotsSchema = z.array(accessSlotSchema).length(ACCESS_SLOTS);
 export const accessHeaderSchema = z
   .object({ accessSalt: encoded32, access: accessSlotsSchema })
   .strict()

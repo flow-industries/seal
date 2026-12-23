@@ -15,7 +15,6 @@ import {
   passkeyVault,
   signedVault,
 } from "../../tests/unlock-fixture.ts";
-import { openAccessSlot, prfInput } from "../crypto/slots.ts";
 import {
   createSeedRecipient,
   type LinkHandoff,
@@ -28,6 +27,7 @@ import {
   typedPairingCode,
 } from "../crypto/link.ts";
 import { passkeyRequestChallenge } from "../crypto/passkey-proof.ts";
+import { openAccessSlot, prfInput } from "../crypto/slots.ts";
 import { handedCheckpoint, LINK_UNVERIFIED } from "../device/client.ts";
 import { SyncFailure } from "../sync/records.ts";
 import {

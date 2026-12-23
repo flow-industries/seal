@@ -3,20 +3,20 @@ import Dexie from "dexie";
 import { IDBKeyRange, indexedDB } from "fake-indexeddb";
 import { passkeyPort } from "../../tests/passkey-port.ts";
 import { signedVault } from "../../tests/unlock-fixture.ts";
+import { passkeyAdmin, type VaultAccess } from "../crypto/access.ts";
+import { decryptContainerRoot } from "../crypto/container.ts";
+import { createVaultKey } from "../crypto/index.ts";
 import {
   accessHeaderCommitment,
   createAccessHeader,
   createAccessRecipient,
 } from "../crypto/slots.ts";
-import { passkeyAdmin, type VaultAccess } from "../crypto/access.ts";
-import { decryptContainerRoot } from "../crypto/container.ts";
-import { createVaultKey } from "../crypto/index.ts";
 import { VaultSyncEngine } from "../sync/vault-engine.ts";
 import { captureSnapshot } from "../sync/vault-snapshot.ts";
 import {
-  VaultTransport,
   readVerifiedVaultRoot,
   type VaultRecord,
+  VaultTransport,
   type VaultTransportRpc,
 } from "../sync/vault-transport.ts";
 import { createSession, type VaultSession } from "../vault/session.ts";

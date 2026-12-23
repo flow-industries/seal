@@ -1,4 +1,4 @@
-import { z } from "zod";
+import type { z } from "zod";
 import type { VaultTransportRpc } from "../sync/vault-transport.ts";
 import { type Answer, answered, refusal, send } from "./http.ts";
 import { type PdsOptions, publicVault } from "./pds.ts";
@@ -10,6 +10,7 @@ import {
   deviceAuthorizationSchema,
   deviceTokensSchema,
   NoteError,
+  type RequestFields,
 } from "./types.ts";
 import { defaultFetch, type NoteRequest, vaultWriter } from "./vault.ts";
 
@@ -24,7 +25,7 @@ export interface DeviceClientOptions extends PdsOptions {
 async function grant<T>(
   { host, fetch = defaultFetch }: DeviceClientOptions,
   path: "authorize" | "token" | "refresh",
-  body: object,
+  body: RequestFields,
   schema: z.ZodType<T>,
   signal?: AbortSignal,
 ): Promise<T> {
@@ -108,12 +109,13 @@ function deviceRequests(
   store: DeviceCredentialStore,
 ) {
   let refreshing: Promise<DeviceCredentials> | null = null;
-  /** Single-flight, and re-read first: a second rotation of a rotated token would be taken for theft and unlink the device. */
-  function rotate(stale: DeviceCredentials) {
-    refreshing ??= (async () => {
-      const latest = await store.read();
-      if (latest && latest.refreshToken !== stale.refreshToken) return latest;
-      const next = credentialsOf(
+  /** Marks an unlinked device's token as spent, so the next open asks again and learns it was unlinked, rather than trust the token's clock. */
+  async function spent(credentials: DeviceCredentials) {
+    await store.write({ ...credentials, accessExpiresAt: 0 });
+  }
+  async function refreshed(stale: DeviceCredentials) {
+    try {
+      return credentialsOf(
         await grant(
           options,
           "refresh",
@@ -121,6 +123,18 @@ function deviceRequests(
           deviceTokensSchema,
         ),
       );
+    } catch (error) {
+      if (error instanceof NoteError && error.code === "INVALID_GRANT")
+        await spent(stale);
+      throw error;
+    }
+  }
+  /** Single-flight, and re-read first: a second rotation of a rotated token would be taken for theft and unlink the device. */
+  function rotate(stale: DeviceCredentials) {
+    refreshing ??= (async () => {
+      const latest = await store.read();
+      if (latest && latest.refreshToken !== stale.refreshToken) return latest;
+      const next = await refreshed(stale);
       if (next.did !== stale.did) throw new NoteError("INVALID_GRANT", 400);
       await store.write(next);
       return next;
@@ -155,9 +169,12 @@ function deviceRequests(
     let answer: Answer = await post(current);
     // A 401 is answered before anything is written, so one retry with a fresh token is safe.
     if (answer.response.status === 401) {
-      answer = await post(await credentials(current.accessToken));
-      if (answer.response.status === 401)
+      const renewed = await credentials(current.accessToken);
+      answer = await post(renewed);
+      if (answer.response.status === 401) {
+        await spent(renewed);
         throw new NoteError("INVALID_GRANT", 401);
+      }
     }
     if (!answer.response.ok) throw refusal(answer);
     return answer;

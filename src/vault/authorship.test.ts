@@ -6,12 +6,11 @@ import { planPreviewAssets } from "../../tests/preview-planner.ts";
 import { legacyHeader, signedVault } from "../../tests/unlock-fixture.ts";
 import { SYNC_LOCKED } from "../app/runtime.ts";
 import { synchronizedRuntime } from "../app/synchronized-runtime.ts";
-import { createAccessRecipient } from "../crypto/slots.ts";
 import {
+  type AccessMetadata,
   type AccessSigner,
   createSeedRecipient,
   passkeyAdmin,
-  type AccessMetadata,
   seedSigningKey,
 } from "../crypto/access.ts";
 import {
@@ -19,6 +18,7 @@ import {
   type RunPolicy,
   signEntry,
 } from "../crypto/authorship.ts";
+import { createAccessRecipient } from "../crypto/slots.ts";
 import { SyncFailure } from "../sync/records.ts";
 import { VaultSyncEngine } from "../sync/vault-engine.ts";
 import {

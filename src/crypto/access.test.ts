@@ -2,13 +2,6 @@ import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import sodium from "libsodium-wrappers-sumo";
 import {
-  accessHeaderCommitment,
-  createAccessHeader,
-  createAccessRecipient,
-  deriveSeed,
-  passkeySeed,
-} from "./slots.ts";
-import {
   type AccessContext,
   type AccessMetadata,
   type AccessSigner,
@@ -24,6 +17,13 @@ import {
   type StatementKind,
   type VaultRecipient,
 } from "./access.ts";
+import {
+  accessHeaderCommitment,
+  createAccessHeader,
+  createAccessRecipient,
+  deriveSeed,
+  passkeySeed,
+} from "./slots.ts";
 
 const did = "did:plc:signedaccess";
 const vault = "0b6e4e2a-5f0e-4c7e-9d1a-3c2b1a0f9e8d";

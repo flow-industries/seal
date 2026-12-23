@@ -9,6 +9,8 @@ export const VAULT_RKEY = "vault";
 export const vaultUri = (did: string) =>
   `at://${did}/${VAULT_COLLECTION}/${VAULT_RKEY}`;
 
+/** What a JSON request may carry besides a vault record. */
+export type RequestFields = Readonly<Record<string, string | null | true>>;
 /** How a request reaches a server, for a host with its own HTTP client. */
 export type NoteFetch = (url: string, init: RequestInit) => Promise<Response>;
 
@@ -64,7 +66,11 @@ export class NoteError extends Error {
   constructor(
     code: string,
     status: number,
-    extra: { reason?: ProviderLimit; detail?: string; retryAfter?: number } = {},
+    extra: {
+      reason?: ProviderLimit;
+      detail?: string;
+      retryAfter?: number;
+    } = {},
   ) {
     super(code);
     this.name = "NoteError";
@@ -81,7 +87,7 @@ export const DEVICE_REFRESH_PREFIX = "fndr_";
 export const deviceKindSchema = z.enum(["device", "agent"]);
 export type DeviceKind = z.infer<typeof deviceKindSchema>;
 /** What a device submits to start linking; every binary field is unpadded base64url. */
-export interface DeviceRequest {
+export type DeviceRequest = {
   kind: DeviceKind;
   label: string;
   boxPublicKey: string;
@@ -90,7 +96,7 @@ export interface DeviceRequest {
   commitment: string;
   /** An Ed25519 signature by `signPublicKey` over `deviceAuthorizeMessage`. */
   proof: string;
-}
+};
 export const deviceAuthorizationSchema = z.object({
   deviceCode: z.string().min(1).max(512),
   userCode: z.string().min(1).max(64),

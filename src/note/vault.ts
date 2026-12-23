@@ -5,7 +5,7 @@ import {
   vaultWriteSchema,
 } from "../sync/vault-transport.ts";
 import { type Answer, answered } from "./http.ts";
-import { NoteError, type NoteFetch } from "./types.ts";
+import { NoteError, type NoteFetch, type RequestFields } from "./types.ts";
 
 const SAVE_TIMEOUT_MS = 60_000;
 const BASE32 = "abcdefghijklmnopqrstuvwxyz234567";
@@ -23,7 +23,7 @@ export const defaultFetch: NoteFetch = (url, init) =>
 export async function postJson<T>(
   request: NoteRequest,
   path: `/api/${string}`,
-  body: object,
+  body: RequestFields,
   schema: z.ZodType<T>,
   signal?: AbortSignal,
 ): Promise<T> {

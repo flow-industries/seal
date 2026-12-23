@@ -35,10 +35,10 @@ import {
   type SnapshotEntry,
 } from "./vault-snapshot.ts";
 import {
-  VaultTransport,
   staysJournal,
   transientFailure,
   type VaultRecord,
+  VaultTransport,
   type VaultTransportRpc,
   vaultBlobSchema,
   vaultRecordSchema,

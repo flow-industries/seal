@@ -1,10 +1,4 @@
 import {
-  ACCESS_SLOTS,
-  NO_ACCESS_SLOT,
-  prfInput,
-  unwrapAccessKey,
-} from "../crypto/slots.ts";
-import {
   type AccessContext,
   type AccessMetadata,
   type AccessSigner,
@@ -38,6 +32,12 @@ import {
   recoverySeed,
 } from "../crypto/index.ts";
 import { matchesLinkCommitment, sealLinkHandoff } from "../crypto/link.ts";
+import {
+  ACCESS_SLOTS,
+  NO_ACCESS_SLOT,
+  prfInput,
+  unwrapAccessKey,
+} from "../crypto/slots.ts";
 import { NoteError } from "../note/types.ts";
 import { rekeySnapshot } from "../sync/rekey.ts";
 import { type SnapshotEntry, snapshotRemote } from "../sync/vault-snapshot.ts";
@@ -67,6 +67,7 @@ import {
   UnlockError,
   type UnlockOptions,
   type UnlockResult,
+  VaultMissingError,
 } from "./runtime.ts";
 
 /**
@@ -460,7 +461,11 @@ async function rekeyRecovered(
   expectedCid: string,
   statement: Parameters<typeof signedState>[2],
   guard: () => void,
-): Promise<{ key: Uint8Array; state: VerifiedVault; entries: SnapshotEntry[] }> {
+): Promise<{
+  key: Uint8Array;
+  state: VerifiedVault;
+  entries: SnapshotEntry[];
+}> {
   const revokeDevices = port.revokeDevices?.bind(port);
   if (!port.rekey || !revokeDevices)
     throw new Error("Vault re-key unavailable");
@@ -526,10 +531,7 @@ export async function selfSigned(
   checkpoint: CheckpointPolicy | null,
   self: VaultRecipient,
 ): Promise<boolean> {
-  if (
-    state.trust !== "tofu" ||
-    (checkpoint && "resetCandidates" in checkpoint)
-  )
+  if (state.trust !== "tofu" || (checkpoint && "resetCandidates" in checkpoint))
     return false;
   return signedBy(
     state.access.metadata,
@@ -612,6 +614,7 @@ async function openRecovery(
     seed.fill(0);
   }
 }
+// biome-ignore lint/plugin: Caught failures are classified here by their fixed message.
 const noSlot = (error: unknown) =>
   error instanceof Error && error.message === NO_ACCESS_SLOT;
 /** An unlocked vault, before its session opens; `entries` is what a re-key just wrote. */
@@ -888,7 +891,7 @@ export async function addVaultRecipient(
     const remote = await readRemoteHeader(port, guard);
     const checkpoint = await port.checkpoint();
     guard();
-    if (!remote) throw new Error("Existing vault key unavailable");
+    if (!remote) throw new VaultMissingError(!!checkpoint);
     const earlier = assertTrustedPin(checkpoint);
     answer = await answeringPasskey(port, did, guard);
     const { admin } = answer;
@@ -1272,8 +1275,7 @@ export async function unlockVault(
     const checkpoint = await port.checkpoint();
     guard();
     if (!remote) {
-      if (checkpoint) throw new Error("Vault rollback or key loss detected");
-      if (!setup) throw new Error("Existing vault key unavailable");
+      if (checkpoint || !setup) throw new VaultMissingError(!!checkpoint);
       answer = await answeringPasskey(port, did, guard);
       const key = await createVaultKey();
       opened = {
@@ -1352,12 +1354,7 @@ async function seedVault(port: SeedUnlockPort, seed: Uint8Array) {
   }
   const checkpoint = await port.checkpoint();
   guard();
-  if (!remote)
-    throw new Error(
-      checkpoint
-        ? "Vault rollback or key loss detected"
-        : "Existing vault key unavailable",
-    );
+  if (!remote) throw new VaultMissingError(!!checkpoint);
   const last = lastCheckpoint(checkpoint);
   if (!last) throw new Error("Vault access isn't pinned on this device");
   // Only the id and box key locate this holder's slot, so any seed kind yields the same reference.

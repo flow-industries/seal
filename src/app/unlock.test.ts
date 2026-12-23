@@ -9,17 +9,17 @@ import {
   signedVault,
 } from "../../tests/unlock-fixture.ts";
 import {
-  accessHeaderCommitment,
-  createAccessRecipient,
-  unwrapAccessKey,
-  prfInput,
-} from "../crypto/slots.ts";
-import {
   createSeedRecipient,
   passkeyAdmin,
   UNTRUSTED_ACCESS,
 } from "../crypto/access.ts";
 import { createRecoveryFile } from "../crypto/index.ts";
+import {
+  accessHeaderCommitment,
+  createAccessRecipient,
+  prfInput,
+  unwrapAccessKey,
+} from "../crypto/slots.ts";
 import {
   readVerifiedVaultRoot,
   type VaultRecord,

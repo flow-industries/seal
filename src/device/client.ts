@@ -1,9 +1,10 @@
 import sodium from "libsodium-wrappers-sumo";
-import type {
-  NoteView,
-  StrandedEdits,
-  SyncListener,
-  SyncReport,
+import {
+  type NoteView,
+  type StrandedEdits,
+  type SyncListener,
+  type SyncReport,
+  VaultMissingError,
 } from "../app/runtime.ts";
 import { synchronizedRuntime } from "../app/synchronized-runtime.ts";
 import {
@@ -234,6 +235,8 @@ export interface DeviceVault {
   sync(): Promise<SyncReport>;
   /** `SYNC_LOCKED` means the device lost access and the keys are gone: open it again to learn why. */
   subscribe(listener: SyncListener): () => void;
+  /** The host's own words for the refusal the last sync met, when it gave any. */
+  refusalDetail(): string | undefined;
   subscribeChanges(listener: () => void): () => void;
   /** Hears about every write that left another admin's code unsigned, or its links stale. */
   subscribeTrustLoss(listener: (loss: TrustLoss) => void): () => void;
@@ -539,7 +542,7 @@ export async function linkDevice(
     for (;;) {
       if (elapsed() >= deadline) throw new Error(LINK_UNVERIFIED);
       const record = await readRecord(rpc, signal);
-      if (!record) throw new Error("Existing vault key unavailable");
+      if (!record) throw new VaultMissingError(false);
       const checkpoint = await handedCheckpoint(
         record,
         seed,
@@ -737,6 +740,7 @@ function sessionVault(
     compose: (request) => tracked(() => runtime.compose(request)),
     sync: () => runtime.sync(),
     subscribe: (listener) => runtime.subscribe(listener),
+    refusalDetail: () => runtime.refusalDetail(),
     subscribeChanges: (listener) => runtime.subscribeChanges(listener),
     subscribeTrustLoss: (listener) => runtime.subscribeTrustLoss(listener),
     stop() {

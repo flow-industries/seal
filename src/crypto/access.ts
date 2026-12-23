@@ -538,8 +538,7 @@ export async function acceptAccess(
   const recipients: string[] = [];
   for (const recipient of metadata.recipients) {
     recipients.push(await recipientDigest(recipient));
-    if (recipient.role === "admin")
-      admins.push(await adminDigest(recipient));
+    if (recipient.role === "admin") admins.push(await adminDigest(recipient));
   }
   return pinnedAccessSchema.parse({
     statement,

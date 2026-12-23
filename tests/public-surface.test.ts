@@ -1,10 +1,10 @@
 // biome-ignore-all lint/plugin: Adversarial public-surface qualification must inspect arbitrary encodings and deliberately mutate invalid fixtures.
 import { describe, expect, test } from "bun:test";
+import { CHUNK_BYTES, encryptContainer } from "../src/crypto/container.ts";
 import {
   createAccessHeader,
   createAccessRecipient,
 } from "../src/crypto/slots.ts";
-import { CHUNK_BYTES, encryptContainer } from "../src/crypto/container.ts";
 import {
   assertFreshPublication,
   assertJournalPublication,

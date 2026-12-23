@@ -6,8 +6,8 @@ import {
   accessHeaderSchema,
   createAccessHeader,
   createAccessRecipient,
-  unwrapAccessKey,
   prfInput,
+  unwrapAccessKey,
 } from "./slots.ts";
 
 const did = "did:plc:owner";

@@ -7,8 +7,8 @@ import {
   passkeyVault,
   signedVault,
 } from "../../tests/unlock-fixture.ts";
-import { createAccessRecipient } from "../crypto/slots.ts";
 import { createSeedRecipient } from "../crypto/access.ts";
+import { createAccessRecipient } from "../crypto/slots.ts";
 import type { VaultRecord } from "../sync/vault-transport.ts";
 import { VaultDatabase } from "../vault/storage.ts";
 import { localRuntime } from "./local-runtime.ts";

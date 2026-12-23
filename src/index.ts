@@ -26,6 +26,7 @@ export {
   type SyncReport,
   type SyncStatus,
   UnlockError,
+  VaultMissingError,
 } from "./app/runtime.ts";
 export type { EntryRunner, RevisionOrigin } from "./crypto/authorship.ts";
 export {

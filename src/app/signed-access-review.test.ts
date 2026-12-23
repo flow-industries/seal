@@ -7,11 +7,6 @@ import {
   signedVault,
 } from "../../tests/unlock-fixture.ts";
 import {
-  accessHeaderCommitment,
-  createAccessRecipient,
-  deriveSeed,
-} from "../crypto/slots.ts";
-import {
   type AccessMetadata,
   type AccessSigner,
   createSeedRecipient,
@@ -19,6 +14,11 @@ import {
   type VaultRecipient,
 } from "../crypto/access.ts";
 import { createRecoveryFile } from "../crypto/index.ts";
+import {
+  accessHeaderCommitment,
+  createAccessRecipient,
+  deriveSeed,
+} from "../crypto/slots.ts";
 import {
   readVerifiedVaultRoot,
   type VaultRecord,

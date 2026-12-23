@@ -18,8 +18,8 @@ import type { PinnedAccess, VaultAccess } from "../src/crypto/access.ts";
 import { SyncFailure } from "../src/sync/records.ts";
 import type { SnapshotEntry } from "../src/sync/vault-snapshot.ts";
 import {
-  VaultTransport,
   MANAGED_QUOTA_BYTES,
+  VaultTransport,
   type VaultTransportRpc,
   type VerifiedBase,
   vaultRecordSchema,

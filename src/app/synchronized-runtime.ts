@@ -80,7 +80,12 @@ export function synchronizedRuntime(
   connect: () => Promise<VaultSnapshotTransport>,
   flushLimit = LOCK_FLUSH_TIMEOUT_MS,
 ): NoteRuntime &
-  Required<Pick<NoteRuntime, "subscribe" | "subscribeTrustLoss" | "sync">> & {
+  Required<
+    Pick<
+      NoteRuntime,
+      "subscribe" | "subscribeTrustLoss" | "sync" | "unreadable" | "refusalDetail"
+    >
+  > & {
     /** Resolves once no sync is running; after `lock()`, none starts again. */
     settled(): Promise<void>;
   } {
@@ -109,18 +114,22 @@ export function synchronizedRuntime(
         void Promise.resolve(listener(status)).catch(() => {});
       } catch {}
   };
+  const reportOf = (read: boolean): SyncReport => ({
+    read,
+    unreadable: engine?.unreadable() ?? 0,
+  });
   async function coordinate(save: boolean): Promise<SyncReport> {
     if (!engine) {
       const transport = await connect();
       if (stopped) {
         transport.stop?.();
-        return { read: false };
+        return reportOf(false);
       }
       engine = new VaultSyncEngine(session, transport);
     }
     const result = await engine.sync(save);
     if (result.uploaded) savedAt = Date.now();
-    const report = { read: result.read };
+    const report = reportOf(result.read);
     if (stopped) return report;
     if (result.blocked === "busy") {
       busyRetry = setTimeout(() => {
@@ -154,7 +163,7 @@ export function synchronizedRuntime(
     return report;
   }
   function synchronize(save = true): Promise<SyncReport> {
-    if (stopped) return Promise.resolve({ read: false });
+    if (stopped) return Promise.resolve(reportOf(false));
     if (running) return running;
     clearTimeout(busyRetry);
     busyRetry = undefined;
@@ -162,7 +171,7 @@ export function synchronizedRuntime(
       .catch(async (error) => {
         if (error instanceof VaultAccessError) await lockOut();
         else publish(SYNC_PENDING);
-        return { read: false };
+        return reportOf(false);
       })
       .finally(() => {
         running = null;

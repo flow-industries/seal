@@ -54,9 +54,9 @@ import {
 import { rekeySnapshot } from "../sync/rekey.ts";
 import type { SnapshotEntry } from "../sync/vault-snapshot.ts";
 import {
-  VaultTransport,
   readVerifiedVaultRoot,
   type VaultRecord,
+  VaultTransport,
 } from "../sync/vault-transport.ts";
 import type { TrustLoss } from "../vault/session.ts";
 import { vaultDatabaseNames } from "../vault/storage.ts";
@@ -964,8 +964,7 @@ describe("a device vault's writes follow the session's carry rules", () => {
 function stalling(
   expiresIn: number,
   token: () => Response | Promise<Response>,
-  records: () => VaultRecord | null | Promise<VaultRecord | null> = () =>
-    null,
+  records: () => VaultRecord | null | Promise<VaultRecord | null> = () => null,
   authorize: { userCode?: string; verificationUri?: string } = {},
 ) {
   const userCode = authorize.userCode ?? "BCDF-GHJK";

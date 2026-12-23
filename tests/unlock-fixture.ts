@@ -1,10 +1,5 @@
 import type { PinnedVault, VerifiedVault } from "../src/app/unlock.ts";
 import {
-  type AccessRecipient,
-  accessHeaderCommitment,
-  createAccessHeader,
-} from "../src/crypto/slots.ts";
-import {
   type AccessContext,
   type AccessSigner,
   acceptAccess,
@@ -14,6 +9,11 @@ import {
   type VaultRecipient,
 } from "../src/crypto/access.ts";
 import { CHUNK_BYTES, encryptContainer } from "../src/crypto/container.ts";
+import {
+  type AccessRecipient,
+  accessHeaderCommitment,
+  createAccessHeader,
+} from "../src/crypto/slots.ts";
 import type {
   VaultRecord,
   VaultTransportRpc,

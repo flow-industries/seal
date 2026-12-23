@@ -41,6 +41,15 @@ export interface BrowserApi extends DeviceApi {
    * Refusals are thrown: `PROVIDER_LIMIT` means it doesn't.
    */
   probeHost(): Promise<void>;
+  /**
+   * Deletes the vault record at `swapRecord` on the person's own server, then
+   * everything NOTE holds for the account, and signs it out everywhere; it can
+   * be repeated until it answers. With `keepRecord` the encrypted record
+   * stays: for when NOTE may no longer write there, or that server is gone.
+   */
+  deleteData(
+    what: { swapRecord: string | null } | { keepRecord: true },
+  ): Promise<void>;
 }
 
 /** NOTE's server for the signed-in browser. Every request names the account it is meant for, so a session that changed hands is refused. */
@@ -107,6 +116,14 @@ export function browserApi(
     async revokeRecipient(recipientId) {
       for (const device of await list())
         if (device.recipientId === recipientId) await revoke(device.id);
+    },
+    async deleteData(what) {
+      await postJson(
+        request,
+        "/api/data/delete",
+        { ...what },
+        z.object({ ok: z.literal(true) }),
+      );
     },
     async probeHost() {
       for (let attempt = 1; ; attempt++) {

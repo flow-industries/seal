@@ -1,11 +1,11 @@
 import sodium from "libsodium-wrappers-sumo";
-import { deriveSeed } from "./slots.ts";
 import {
   type LinkHandoff,
   openSealedToSeed,
   type PinnedAccess,
   type RecipientRef,
 } from "./access.ts";
+import { deriveSeed } from "./slots.ts";
 
 const encoder = new TextEncoder();
 const USER_CODE = /^[BCDFGHJKLMNPQRSTVWXZ]{8}$/;

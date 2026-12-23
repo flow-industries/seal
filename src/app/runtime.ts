@@ -128,6 +128,11 @@ export interface SyncReport {
    * a vault no sync has read.
    */
   read: boolean;
+  /**
+   * Items the vault holds that this device can't read, such as a newer
+   * client's. They are missing from what it reads, but they weren't deleted.
+   */
+  unreadable: number;
 }
 export interface VaultAccessView {
   did: string;
@@ -256,6 +261,18 @@ export class AccessRemovedError extends UnlockError {
         : "This passkey or device isn’t in your notepad’s access any more. If you didn’t remove it, open your notepad on another device and check Access.",
     );
     this.reason = reason;
+  }
+}
+/** The account holds no notepad: `held` when this device had one from it before. */
+export class VaultMissingError extends UnlockError {
+  readonly held: boolean;
+  constructor(held: boolean) {
+    super(
+      held
+        ? "Your account no longer holds your notepad. If you didn’t delete it, keep this device’s copy: it may be the only one left."
+        : "Your account has no notepad yet. Set one up in NOTE first.",
+    );
+    this.held = held;
   }
 }
 /**

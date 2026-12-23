@@ -1,11 +1,8 @@
 import sodium from "libsodium-wrappers-sumo";
 import { z } from "zod";
-import { encoded32 } from "./slots.ts";
-import {
-  encoded64,
-  type VaultRecipient,
-} from "./access.ts";
+import { encoded64, type VaultRecipient } from "./access.ts";
 import type { Envelope } from "./index.ts";
+import { encoded32 } from "./slots.ts";
 
 const encoder = new TextEncoder();
 export const entryAuthorSchema = z

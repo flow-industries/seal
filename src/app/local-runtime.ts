@@ -405,12 +405,6 @@ export function localRuntime(session: VaultSession) {
         .filter((note) => !isInternalWritingPath(note.path))
         .map((note) => ({ id: note.id, line: note.line }));
     },
-    async recovery() {
-      check();
-      const file = await session.createRecoveryFile();
-      check();
-      return new Blob([JSON.stringify(file)], { type: "application/json" });
-    },
     lock() {
       locked = true;
       for (const unsubscribe of subscriptions) unsubscribe();

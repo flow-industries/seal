@@ -104,7 +104,8 @@ export class VaultSyncEngine {
         const pending = captured.pending.filter(
           ({ id }) => !unreadable.has(id),
         );
-        if (!pending.length || this.stopped) return { synced: 0, read, uploaded };
+        if (!pending.length || this.stopped)
+          return { synced: 0, read, uploaded };
         const entries = captured.entries.filter(
           (entry) => !unreadable.has(entry.id),
         );

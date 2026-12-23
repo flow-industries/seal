@@ -1,20 +1,10 @@
 import { z } from "zod";
 import {
-  accessHeaderCommitment,
-  accessSlotsSchema,
-} from "../crypto/slots.ts";
-import {
-  NoteError,
-  type ProviderLimit,
-  VAULT_COLLECTION,
-  vaultUri,
-} from "../note/types.ts";
-import {
+  type AccessMetadata,
   acceptAccess,
+  accessMetadataSchema,
   accessSaltFor,
   listsRecipient,
-  type AccessMetadata,
-  accessMetadataSchema,
   type PinnedAccess,
   type RecipientRef,
   type VaultAccess,
@@ -36,6 +26,13 @@ import {
   resealContainerRoot,
   type SealedChunk,
 } from "../crypto/container.ts";
+import { accessHeaderCommitment, accessSlotsSchema } from "../crypto/slots.ts";
+import {
+  NoteError,
+  type ProviderLimit,
+  VAULT_COLLECTION,
+  vaultUri,
+} from "../note/types.ts";
 import { SyncFailure } from "./records.ts";
 import {
   applyJournal,
@@ -244,11 +241,11 @@ const failureReasons = new Map<string, SyncFailure["reason"]>([
   ["UPLOAD_INCOMPLETE", "connection"],
   ["UPLOAD_BUSY", "busy"],
 ]);
-const limitReasons: Record<ProviderLimit, SyncFailure["reason"]> = {
+const limitReasons = {
   size: "host-size",
   quota: "quota",
   rate: "rate-limited",
-};
+} as const satisfies Record<ProviderLimit, SyncFailure["reason"]>;
 /** A failure that trying again later may pass: the connection failed, or NOTE was busy. */
 export type TransientFailure = "connection" | "busy";
 /**

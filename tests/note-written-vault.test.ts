@@ -10,11 +10,6 @@ import {
   unlockVaultWithSeed,
 } from "../src/app/unlock.ts";
 import {
-  deriveSeed,
-  unwrapAccessKey,
-  prfInput,
-} from "../src/crypto/slots.ts";
-import {
   acceptAccess,
   accessMetadataSchema,
   createSeedRecipient,
@@ -42,6 +37,7 @@ import {
   typedPairingCode,
 } from "../src/crypto/link.ts";
 import { passkeyRequestChallenge } from "../src/crypto/passkey-proof.ts";
+import { deriveSeed, prfInput, unwrapAccessKey } from "../src/crypto/slots.ts";
 import { handedCheckpoint } from "../src/device/client.ts";
 import {
   decodeSnapshot,
