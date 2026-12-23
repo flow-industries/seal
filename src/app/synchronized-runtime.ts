@@ -13,11 +13,13 @@ import {
   SYNC_CONNECTION_FAILED,
   SYNC_HOST_SIZE,
   SYNC_LOCKED,
+  SYNC_OLDER_COPY,
   SYNC_PENDING,
   SYNC_QUOTA_REACHED,
   SYNC_RATE_LIMITED,
   SYNC_RECONNECT_REQUIRED,
   SYNC_TOO_LARGE,
+  SYNC_UNDECIDED,
   SYNCED,
   type SyncBackoffStatus,
   type SyncListener,
@@ -58,10 +60,16 @@ const refusals = new Map<SyncResult["blocked"], SyncRefusal>([
   ["host-size", SYNC_HOST_SIZE],
 ]);
 
-function syncStatus(blocked: SyncResult["blocked"], pending: number) {
+function syncStatus(
+  blocked: SyncResult["blocked"],
+  undecided: number,
+  pending: number,
+) {
   if (blocked === "reconnect") return SYNC_RECONNECT_REQUIRED;
   if (blocked === "connection") return SYNC_CONNECTION_FAILED;
+  if (blocked === "older-copy") return SYNC_OLDER_COPY;
   if (blocked) return SYNC_BLOCKED;
+  if (undecided) return SYNC_UNDECIDED;
   return pending ? SYNC_PENDING : SYNCED;
 }
 
@@ -89,6 +97,9 @@ export function synchronizedRuntime(
       | "sync"
       | "unreadable"
       | "refusalDetail"
+      | "restoredAt"
+      | "undecided"
+      | "keepBoth"
     >
   > & {
     /** Resolves once no sync is running; after `lock()`, none starts again. */
@@ -109,6 +120,7 @@ export function synchronizedRuntime(
    */
   let saveBlocked: SyncResult["blocked"];
   let refusalDetail: string | undefined;
+  let restoredAt: number | undefined;
   let busyRetry: ReturnType<typeof setTimeout> | undefined;
   let backoff: {
     step: number;
@@ -142,6 +154,7 @@ export function synchronizedRuntime(
     if (result.blocked === "offline" && result.retryAfter)
       saveDueAt = Date.now() + result.retryAfter * 1000;
     else if (result.uploaded) saveDueAt = Date.now() + SAVE_INTERVAL_MS;
+    if (result.restored) restoredAt = Date.now();
     const report = reportOf(result.read);
     if (stopped) return report;
     const verdict = !["connection", "offline", "busy"].includes(
@@ -178,11 +191,12 @@ export function synchronizedRuntime(
       return report;
     }
     if (!result.blocked && save) backoff = null;
-    const pending = await session.database.outbox.count();
+    const pending = (await session.database.outbox.count()) + result.behind;
     const waiting = pending ? saveBlocked : undefined;
     publish(
       syncStatus(
         waiting === "reconnect" ? waiting : (result.blocked ?? waiting),
+        engine.undecided().length,
         pending,
       ),
     );
@@ -271,6 +285,14 @@ export function synchronizedRuntime(
     );
     local.lock();
   }
+  /**
+   * Syncs and saves now, whatever `SAVE_INTERVAL_MS` says, and reports the
+   * run that holds the caller's latest edits (`saveAfterRunning`).
+   */
+  function syncNow(): Promise<SyncReport> {
+    backoff = null;
+    return running ? saveAfterRunning() : synchronize();
+  }
   return {
     ...local,
     async permanentRemove(id) {
@@ -290,16 +312,15 @@ export function synchronizedRuntime(
         listeners.delete(listener);
       };
     },
-    /**
-     * Syncs and saves now, whatever `SAVE_INTERVAL_MS` says, and reports the
-     * run that holds the caller's latest edits (`saveAfterRunning`).
-     */
-    sync() {
-      backoff = null;
-      return running ? saveAfterRunning() : synchronize();
-    },
+    sync: syncNow,
     unreadable: () => engine?.unreadable() ?? 0,
     refusalDetail: () => refusalDetail,
+    restoredAt: () => restoredAt,
+    undecided: () => engine?.undecided() ?? [],
+    async keepBoth() {
+      await engine?.keepBoth();
+      return syncNow();
+    },
     lock: stop,
     async settled() {
       await running;

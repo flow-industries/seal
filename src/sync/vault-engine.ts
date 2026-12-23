@@ -1,4 +1,5 @@
 import type { VaultSession } from "../vault/session.ts";
+import { revisionDigest } from "../vault/storage.ts";
 import { SyncFailure } from "./records.ts";
 import {
   captureSnapshot,
@@ -9,7 +10,8 @@ import {
 
 export interface SyncResult {
   synced: number;
-  blocked?: SyncFailure["reason"];
+  /** `older-copy`: the host took this device's newer items and then returned the same older record again. */
+  blocked?: SyncFailure["reason"] | "older-copy";
   retryAfter?: number;
   /** The host's own words for a refusal. */
   detail?: string;
@@ -17,6 +19,10 @@ export interface SyncResult {
   uploaded: boolean;
   /** This sync read the vault from the PDS and applied it, so the session now reflects it. */
   read: boolean;
+  /** Items this device knows the host held, and which it lacks or holds an older revision of now. */
+  behind: number;
+  /** This sync put those items back. */
+  restored: boolean;
 }
 export class VaultSyncEngine {
   private stopped = false;
@@ -32,6 +38,18 @@ export class VaultSyncEngine {
    * drop them.
    */
   private quarantine: SnapshotEntry[] = [];
+  /**
+   * Entries that may be older than this device's copy or another device's
+   * edit on top of an older one (`VaultSession.placeRemote`). Neither is
+   * given up: the entry is never applied and every write carries it through,
+   * and this device's copy and its edits stay here, until the host moves on
+   * or the person keeps both.
+   */
+  private held: SnapshotEntry[] = [];
+  /** The revisions the person chose to keep beside this device's own, by `revisionDigest`. */
+  private keep = new Set<string>();
+  /** Records this device already put its newer items back over. A host that returns one again isn't keeping writes, so they stop. */
+  private restoredOver = new Set<string>();
   constructor(session: VaultSession, transport: VaultSnapshotTransport) {
     this.session = session;
     this.transport = transport;
@@ -39,6 +57,14 @@ export class VaultSyncEngine {
   /** How many entries the last sync couldn't read. */
   unreadable(): number {
     return this.quarantine.length;
+  }
+  /** The items whose newer version this device can't tell, as of the last sync. */
+  undecided(): string[] {
+    return this.held.map((entry) => entry.id);
+  }
+  /** The next sync keeps the host's version of each `undecided` item, exactly as last read, as a copy beside this device's. */
+  async keepBoth(): Promise<void> {
+    for (const entry of this.held) this.keep.add(await revisionDigest(entry));
   }
   stop(): void {
     this.stopped = true;
@@ -55,10 +81,18 @@ export class VaultSyncEngine {
   private async run(save: boolean): Promise<SyncResult> {
     let read = false;
     let uploaded = false;
+    let behind = 0;
+    const halted = () => ({
+      synced: 0,
+      read,
+      uploaded,
+      behind,
+      restored: false,
+    });
     for (let attempt = 0; attempt < 4 && !this.stopped; attempt++) {
       try {
         const snapshot = await this.transport.readSnapshot();
-        if (this.stopped) return { synced: 0, read, uploaded };
+        if (this.stopped) return halted();
         if (snapshot?.access) this.session.authorize(snapshot.access);
         const incoming: (ReturnType<typeof snapshotRemote> & {
           entry: SnapshotEntry;
@@ -72,11 +106,14 @@ export class VaultSyncEngine {
           } catch {
             quarantined.push(entry);
           }
-          if (this.stopped) return { synced: 0, read, uploaded };
+          if (this.stopped) return halted();
         }
         this.quarantine = quarantined;
+        const held: SnapshotEntry[] = [];
+        const apply: (() => Promise<void>)[] = [];
+        behind = snapshot ? await this.missing(snapshot.entries) : 0;
         for (const { remote, blobs, entry } of incoming) {
-          if (this.stopped) return { synced: 0, read, uploaded };
+          if (this.stopped) return halted();
           const local = await this.session.database.items.get(remote.record.id);
           // Kept as it is remotely, never applied: other content under a revision id this device already holds.
           if (await this.session.reusesRevision(remote.record, local)) {
@@ -88,38 +125,66 @@ export class VaultSyncEngine {
               await this.session.adoptAuthor(remote.record);
             continue;
           }
-          await this.session.applyRemote(remote, blobs);
+          const place = await this.session.placeRemote(remote);
+          if (place === "older") behind++;
+          else if (
+            place === "undecided" &&
+            !this.keep.has(await revisionDigest(entry))
+          )
+            held.push(entry);
+          else
+            apply.push(() =>
+              this.session.applyRemote(remote, blobs, {
+                wentBack: behind + held.length > 0,
+                keepBoth: place === "undecided",
+              }),
+            );
         }
-        if (this.stopped) return { synced: 0, read, uploaded };
+        this.held = held;
+        for (const run of apply) {
+          if (this.stopped) return halted();
+          await run();
+        }
+        if (this.stopped) return halted();
         await this.session.repairGraph();
         const unreadable = new Set(quarantined.map((entry) => entry.id));
         for (const id of unreadable) {
           await this.session.keepEditBeside(id);
-          if (this.stopped) return { synced: 0, read, uploaded };
+          if (this.stopped) return halted();
         }
         read = true;
-        if (!save) return { synced: 0, read, uploaded };
+        if (behind && snapshot && this.restoredOver.has(snapshot.cid))
+          return { ...halted(), blocked: "older-copy" };
+        if (!save) return halted();
         const captured = await captureSnapshot(this.session.database);
+        const carried = [...quarantined, ...held];
+        const untouched = new Set(carried.map((entry) => entry.id));
         // An edit that lands on an unreadable item after it was set aside waits for the next sync to set it aside too.
-        const pending = captured.pending.filter(
-          ({ id }) => !unreadable.has(id),
-        );
-        if (!pending.length || this.stopped)
-          return { synced: 0, read, uploaded };
+        const pending = captured.pending.filter(({ id }) => !untouched.has(id));
+        if ((!pending.length && !behind) || this.stopped) return halted();
         const entries = captured.entries.filter(
-          (entry) => !unreadable.has(entry.id),
+          (entry) => !untouched.has(entry.id),
         );
         uploaded = true;
         await this.transport.writeSnapshot(
-          [...entries, ...quarantined],
+          [...entries, ...carried],
           snapshot?.cid ?? null,
         );
-        if (this.stopped) return { synced: 0, read, uploaded };
+        if (behind && snapshot) this.restoredOver.add(snapshot.cid);
+        if (this.stopped) return halted();
+        const sent = new Set(pending.map(({ id }) => id));
+        const digests = await Promise.all(
+          entries.filter(({ id }) => sent.has(id)).map(revisionDigest),
+        );
         await this.session.database.transaction(
           "rw",
           this.session.database.items,
           this.session.database.outbox,
+          this.session.database.published,
           async () => {
+            await this.session.database.published.bulkPut(
+              digests.map((digest) => ({ digest })),
+            );
             const published = new Map(
               entries.map((entry) => [entry.id, entry]),
             );
@@ -132,15 +197,15 @@ export class VaultSyncEngine {
               );
           },
         );
-        return { synced: pending.length, read, uploaded };
+        const restored = behind > 0;
+        behind = 0;
+        return { synced: pending.length, read, uploaded, behind, restored };
       } catch (error) {
-        if (this.stopped) return { synced: 0, read, uploaded };
+        if (this.stopped) return halted();
         if (!(error instanceof SyncFailure)) throw error;
         if (error.reason !== "conflict" || attempt === 3)
           return {
-            synced: 0,
-            read,
-            uploaded,
+            ...halted(),
             blocked: error.reason,
             retryAfter: error.retryAfter,
             detail: error.detail,
@@ -148,6 +213,16 @@ export class VaultSyncEngine {
         await new Promise((resolve) => setTimeout(resolve, 25 * 2 ** attempt));
       }
     }
-    return { synced: 0, read, uploaded };
+    return halted();
+  }
+  /** How many items the host held, by this device's own account, that `entries` no longer has. */
+  private async missing(entries: readonly SnapshotEntry[]): Promise<number> {
+    const { items, outbox } = this.session.database;
+    const present = new Set(entries.map((entry) => entry.id));
+    const lacking = (await items.toCollection().primaryKeys()).filter(
+      (id) => !present.has(id),
+    );
+    const waiting = await outbox.bulkGet(lacking);
+    return waiting.filter((edit) => edit?.baseCid !== null).length;
   }
 }

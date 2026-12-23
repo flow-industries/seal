@@ -46,6 +46,7 @@ import {
   type VaultItem,
 } from "./model.ts";
 import {
+  type PendingWrite,
   revisionDigest,
   StaleWriteError,
   type StoredRevision,
@@ -319,6 +320,24 @@ const ASSET_CHUNK_BYTES = 256_000;
 const SEALED_PER_ITEM = 64;
 const sameBytes = (a: Uint8Array, b: Uint8Array) =>
   a.length === b.length && a.every((byte, index) => byte === b[index]);
+function storedRemote(
+  { cid, record }: RemoteRecord,
+  blobs: Uint8Array[] = [],
+): StoredRevision {
+  const stored: StoredRevision = {
+    id: record.id,
+    revision: record.revision,
+    envelope: record.envelope,
+    baseCid: cid,
+    sequence: 0,
+    recordType: record.$type,
+    blobs: record.blobs,
+    chunkHashes: record.chunkHashes,
+    encryptedBlobs: blobs,
+  };
+  if (record.author) stored.author = record.author;
+  return stored;
+}
 /** Items whose content the person wrote in this operation, so their writes are signed. */
 const authored = (items: readonly VaultItem[]) =>
   new Map(items.map((item) => [item.id, true]));
@@ -2441,23 +2460,58 @@ export class VaultSession {
         await this.database.items.update(record.id, { author });
     });
   }
+  /** The lowest revision counter a host that didn't go back can hold for `observed`: that of the last revision this device knows it held. */
+  private async heldCounter(
+    observed: StoredRevision,
+    pending: PendingWrite | undefined,
+  ): Promise<number> {
+    if (pending?.baseCid === null) return 0;
+    const base = pending?.baseRevision;
+    if (base && base.cid !== pending.baseCid)
+      throw new Error("Pending revision base mismatch");
+    const held = base ? { ...pending, ...base } : observed;
+    return (await this.read(held, false)).revisionCounter ?? 1;
+  }
+  /**
+   * Where the host's revision of an item stands against this device's.
+   * `older`: this device already published or took exactly that revision, so
+   * its own came after it, and publishing its own again loses nothing.
+   * `undecided`: the counter is lower than one the host held before, but this
+   * device never saw the revision. It may be an older one, or another
+   * device's new edit on top of an older one, and nothing in it says which.
+   */
+  async placeRemote(
+    remote: RemoteRecord,
+  ): Promise<"current" | "older" | "undecided"> {
+    const { id } = remote.record;
+    const observed = await this.database.items.get(id);
+    const pending = await this.database.outbox.get(id);
+    if (
+      !observed ||
+      observed.revision === remote.record.revision ||
+      pending?.baseCid === remote.cid
+    )
+      return "current";
+    const { revisionCounter } = await this.read(storedRemote(remote), false);
+    if ((revisionCounter ?? 0) >= (await this.heldCounter(observed, pending)))
+      return "current";
+    const digest = await revisionDigest(remote.record);
+    return (await this.database.published.get(digest)) ? "older" : "undecided";
+  }
+  /**
+   * `wentBack`: the host lost something this device knows it held, so a
+   * newer revision may have been written without this device's own, which is
+   * kept beside it. `keepBoth`: the person chose to keep an `undecided`
+   * revision (`placeRemote`) beside this device's.
+   */
   async applyRemote(
     remote: RemoteRecord,
     blobs: Uint8Array[] = [],
+    { wentBack = false, keepBoth = false } = {},
   ): Promise<void> {
     const record = remote.record;
-    const stored: StoredRevision = {
-      id: record.id,
-      revision: record.revision,
-      envelope: record.envelope,
-      baseCid: remote.cid,
-      sequence: 0,
-      recordType: record.$type,
-      blobs: record.blobs,
-      chunkHashes: record.chunkHashes,
-      encryptedBlobs: blobs,
-    };
-    if (record.author) stored.author = record.author;
+    const stored = storedRemote(remote, blobs);
+    const digest = await revisionDigest(record);
     const remoteItem = await this.read(stored);
     if (
       !Number.isSafeInteger(remoteItem.revisionCounter) ||
@@ -2472,22 +2526,15 @@ export class VaultSession {
     const observed = await this.database.items.get(record.id);
     const pending = await this.database.outbox.get(record.id);
     if (pending?.baseCid === remote.cid) return;
+    let overwritten = false;
     if (observed && observed.revision !== record.revision) {
       const current = await this.read(observed);
-      let minimumCounter = current.revisionCounter ?? 1;
-      if (pending?.baseCid === null) minimumCounter = 0;
-      else if (pending?.baseRevision) {
-        if (pending.baseRevision.cid !== pending.baseCid)
-          throw new Error("Pending revision base mismatch");
-        const base = await this.read(
-          { ...pending, ...pending.baseRevision },
-          false,
-        );
-        minimumCounter = base.revisionCounter ?? 1;
-      }
-      if ((remoteItem.revisionCounter ?? 0) < minimumCounter) {
+      if (
+        !keepBoth &&
+        (remoteItem.revisionCounter ?? 0) <
+          (await this.heldCounter(observed, pending))
+      )
         throw new Error("Authenticated stale revision rejected");
-      }
       if (
         (remoteItem.revisionCounter ?? 0) <= (current.revisionCounter ?? 1) &&
         !remoteItem.permanent
@@ -2504,12 +2551,19 @@ export class VaultSession {
           observed,
           stored,
         );
+        await this.database.published.put({ digest });
         this.reportTrustLoss(lost);
         return;
       }
+      overwritten =
+        wentBack &&
+        !current.trashed &&
+        current.kind !== "folder" &&
+        !sameBytes(current.bytes, remoteItem.bytes);
     }
     const conflictingLocal =
-      pending ?? (observed && remoteItem.permanent ? observed : null);
+      pending ??
+      (observed && (remoteItem.permanent || overwritten) ? observed : null);
     if (conflictingLocal && conflictingLocal.revision !== record.revision) {
       const local = await this.read(conflictingLocal);
       const folders = await this.liveFolders();
@@ -2534,10 +2588,13 @@ export class VaultSession {
 
     await this.database.transaction(
       "rw",
-      this.database.items,
-      this.database.outbox,
-      this.database.history,
-      this.database.historyState,
+      [
+        this.database.items,
+        this.database.outbox,
+        this.database.history,
+        this.database.historyState,
+        this.database.published,
+      ],
       async () => {
         const current = await this.database.items.get(record.id);
         const currentPending = await this.database.outbox.get(record.id);
@@ -2552,6 +2609,7 @@ export class VaultSession {
           sequence: (current?.sequence ?? 0) + 1,
         });
         await this.database.outbox.delete(record.id);
+        await this.database.published.put({ digest });
         // The replaced row stays restorable, and a later reuse of its revision id stays detectable.
         if (current && remoteItem.kind === "note")
           await this.database.retainHistory(current);

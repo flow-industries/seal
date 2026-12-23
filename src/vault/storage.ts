@@ -175,6 +175,7 @@ async function retireVaultDatabase(
         database.outbox,
         database.history,
         database.historyState,
+        database.published,
       ],
       async () => {
         const pending = await database.outbox.count();
@@ -183,6 +184,7 @@ async function retireVaultDatabase(
           database.items.clear(),
           database.history.clear(),
           database.historyState.clear(),
+          database.published.clear(),
         ]);
         return 0;
       },
@@ -309,6 +311,12 @@ export class VaultDatabase extends Dexie {
   outbox!: Table<PendingWrite, string>;
   history!: Table<HistoryRevision, string>;
   historyState!: Table<HistoryState, string>;
+  /**
+   * The `revisionDigest` of every revision this device published, or took
+   * from the host. The items here come after each of them, so a host that
+   * returns one of them again went back, and holds nothing new.
+   */
+  published!: Table<{ digest: string }, string>;
   constructor(owner: string, vault: string, epoch = 1, storage?: VaultStorage) {
     super(
       databaseName(owner, vault, epoch, storage?.namespace),
@@ -355,6 +363,7 @@ export class VaultDatabase extends Dexie {
             item.localVersion = crypto.randomUUID();
           }),
       );
+    this.version(4).stores({ published: "digest" });
     // Ciphertext can change without a new revision (repair), as can baseCid (acknowledgement).
     this.items.hook("creating", (_key, item) => {
       item.localVersion = crypto.randomUUID();
