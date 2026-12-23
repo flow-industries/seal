@@ -2,8 +2,7 @@ import { describe, expect, test } from "bun:test";
 import sodium from "libsodium-wrappers-sumo";
 import {
   encryptedHeader,
-  legacyHeader,
-  passkeyVault,
+  recordOver,
   signedVault,
 } from "../../tests/unlock-fixture.ts";
 import {
@@ -11,12 +10,16 @@ import {
   type AccessSigner,
   createSeedRecipient,
   passkeyAdmin,
+  seedSigner,
+  UNTRUSTED_ACCESS,
   type VaultRecipient,
 } from "../crypto/access.ts";
-import { createRecoveryFile } from "../crypto/index.ts";
+import {
+  createRecoverySeed,
+  type RecoveryFile,
+} from "../crypto/index.ts";
 import {
   accessHeaderCommitment,
-  createAccessRecipient,
   deriveSeed,
 } from "../crypto/slots.ts";
 import {
@@ -26,9 +29,9 @@ import {
 import { localRuntime } from "./local-runtime.ts";
 import { RecoveryConfirmationError } from "./runtime.ts";
 import {
-  type Checkpoint,
   type CheckpointPolicy,
   RECOVERY_SUPERSEDED,
+  savedCheckpoint,
   type UnlockPort,
   unlockVault,
   type VerifiedVault,
@@ -39,27 +42,10 @@ const did = "did:plc:review";
 const prf = () => new Uint8Array(32).fill(7);
 const encode = (bytes: Uint8Array) =>
   sodium.to_base64(bytes, sodium.base64_variants.URLSAFE_NO_PADDING);
-const checkpointOf = (state: VerifiedVault): Checkpoint => ({
-  vault: state.vault,
-  epoch: state.epoch,
-  pinned: state.pinned,
-  trust: state.trust,
-});
-const pinnedOf = (policy: CheckpointPolicy | null) =>
-  policy && !("resetCandidates" in policy) ? policy.pinned : undefined;
 const refOf = (recipient: VaultRecipient) => ({
   id: recipient.id,
   boxPublicKey: recipient.boxPublicKey,
 });
-const recoveryFor = (key: Uint8Array, vault: string, epoch = 1) =>
-  createRecoveryFile(key, {
-    did,
-    vault,
-    epoch,
-    item: "recovery",
-    revision: "vault-key-v1",
-    assets: [],
-  });
 /** A key holder's own "recovery" admin: any seed yields a schema-valid admin recipient. */
 async function selfMadeAdmin(fill: number): Promise<AccessSigner> {
   await sodium.ready;
@@ -89,7 +75,7 @@ async function statementOverHeader(
     r.kind,
     r.role,
     r.boxPublicKey,
-    r.signPublicKey ?? null,
+    r.signPublicKey,
     r.label ?? null,
   ]);
   const message = JSON.stringify([
@@ -125,23 +111,26 @@ async function statementOverHeader(
 
 async function world() {
   const key = new Uint8Array(32).fill(9);
-  const { admin, state } = await passkeyVault(key, did, prf(), "connected");
+  const admin = await passkeyAdmin(prf(), "connected", did);
+  const vault = crypto.randomUUID();
+  const { seed, file } = await createRecoverySeed(did, vault);
+  const recovery = await seedSigner(seed);
   const device = await createSeedRecipient(
     new Uint8Array(32).fill(3),
     "device",
     "Laptop",
   );
-  const context = { did, vault: state.vault, epoch: 1 };
+  const context = { did, vault, epoch: 1 };
   const enrolled = await signedVault(
     key,
     context,
-    [admin.recipient, device],
+    [admin.recipient, recovery.recipient, device],
     admin,
     "change",
     2,
   );
   let header: VaultRecord = await encryptedHeader(key, enrolled, did);
-  let checkpoint: CheckpointPolicy | null = checkpointOf(enrolled);
+  let checkpoint: CheckpointPolicy | null = savedCheckpoint(enrolled);
   const published: VerifiedVault[] = [];
   const revocations: Parameters<NonNullable<UnlockPort["revokeDevices"]>>[0][] =
     [];
@@ -149,12 +138,11 @@ async function world() {
   let credentialId = "connected";
   let prompts = 0;
   const port: UnlockPort = {
-    current: () => ({ userId: "u", did, credentialId, sessionVersion: 1 }),
+    current: () => ({ did, sessionVersion: 1 }),
     checkpoint: async () => checkpoint,
     saveCheckpoint: async (value) => {
       checkpoint = value;
     },
-    resolve: async () => ({ did, active: true, authorized: true }),
     readHeader: async () => ({ header, cid: "cid" }),
     publish: async (publishedKey, value) => {
       published.push(value);
@@ -173,13 +161,16 @@ async function world() {
     },
     evaluatePrf: async () => {
       prompts++;
-      return prf();
+      return { credentialId, prf: prf() };
     },
     runtime: (session) => localRuntime(session),
   };
   return {
     key,
     admin,
+    recovery,
+    /** The recovery file the vault lists. */
+    file,
     device,
     context,
     enrolled,
@@ -205,24 +196,21 @@ async function world() {
 /** A recovery that re-keys asks before the passkey prompt and writes nothing until the person confirms. */
 async function recoverConfirmed(
   w: Awaited<ReturnType<typeof world>>,
-  recovery: Awaited<ReturnType<typeof recoveryFor>>,
-  signAccess?: boolean,
+  recovery: RecoveryFile = w.file,
 ) {
   const before = {
     prompts: w.prompts(),
     published: w.published.length,
     revocations: w.revocations.length,
   };
-  await expect(
-    unlockVault(w.port, { recovery }, signAccess),
-  ).rejects.toBeInstanceOf(RecoveryConfirmationError);
+  await expect(unlockVault(w.port, { recovery })).rejects.toBeInstanceOf(RecoveryConfirmationError);
   expect({
     prompts: w.prompts(),
     published: w.published.length,
     revocations: w.revocations.length,
   }).toEqual(before);
   (
-    await unlockVault(w.port, { recovery, confirmRecovery: true }, signAccess)
+    await unlockVault(w.port, { recovery, confirmRecovery: true })
   ).runtime.lock();
 }
 const lastStatement = async (w: Awaited<ReturnType<typeof world>>) => {
@@ -231,7 +219,6 @@ const lastStatement = async (w: Awaited<ReturnType<typeof world>>) => {
     did,
     w.header(),
   );
-  if (!("version" in metadata)) throw new Error("Expected signed access");
   return metadata;
 };
 
@@ -265,110 +252,82 @@ describe("security review regressions", () => {
       "Vault header authentication failed",
     );
     await expect(
-      unlockVault(w.port, {
-        recovery: await recoveryFor(w.key, w.context.vault),
-      }),
+      unlockVault(w.port, { recovery: w.file }),
     ).rejects.toThrow("Vault header authentication failed");
     expect(w.published).toEqual([]);
   });
 
-  test("recovery judges an untrusted statement against the old pin, and re-keys to only what it trusted", async () => {
+  test("on a browser with a trusted pin, recovery refuses a statement a key holder signed, and writes nothing", async () => {
     const w = await world();
     const attacker = await selfMadeAdmin(66);
-    const otherDevice = checkpointOf(w.enrolled);
     const takeover = await signedVault(
       w.key,
       w.context,
-      [w.admin.recipient, w.device, attacker.recipient],
+      [
+        w.admin.recipient,
+        w.recovery.recipient,
+        w.device,
+        attacker.recipient,
+      ],
       attacker,
       "change",
       3,
     );
     w.setHeader(await encryptedHeader(w.key, takeover, did));
-    await expect(unlockVault(w.port)).rejects.toThrow(
-      "not signed by a trusted key",
-    );
-    const recovery = await recoveryFor(w.key, w.context.vault);
-    await recoverConfirmed(w, recovery);
-    const repaired = await lastStatement(w);
-    // The attacker held the old key, so the repair can't keep it.
-    expect(repaired.epoch).toBe(2);
-    await expect(
-      readVerifiedVaultRoot(w.key, did, w.header()),
-    ).rejects.toThrow();
-    expect(repaired.statement).toMatchObject({
-      kind: "change",
-      signer: w.admin.recipient.id,
-      sequence: 3,
-    });
-    expect(repaired.recipients.map((r) => r.id).sort()).toEqual(
-      [w.admin.recipient.id, w.device.id].sort(),
-    );
-    expect(w.revocations).toEqual([
-      { except: repaired.recipients.map((r) => r.id) },
-    ]);
-    const accepted = await verifyHeader(
-      w.currentKey(),
-      did,
-      w.header(),
-      refOf(w.admin.recipient),
-      otherDevice,
-    );
-    expect(accepted.pinned?.sequence).toBe(3);
-    await expect(unlockVault(w.port, { recovery })).rejects.toThrow(
-      RECOVERY_SUPERSEDED,
-    );
-    (await unlockVault(w.port)).runtime.lock();
-    expect(w.published).toHaveLength(1);
+    await expect(unlockVault(w.port)).rejects.toThrow(UNTRUSTED_ACCESS);
+    for (const options of [{}, { confirmRecovery: true }, { sessionOnly: true }])
+      await expect(
+        unlockVault(w.port, { recovery: w.file, ...options }),
+      ).rejects.toThrow(UNTRUSTED_ACCESS);
+    expect(w.published).toEqual([]);
+    expect(w.revocations).toEqual([]);
+    expect(w.checkpoint()).toEqual(savedCheckpoint(w.enrolled));
   });
 
-  test("recovery on a device with no pin keeps only the recovering passkey", async () => {
-    const w = await world();
-    const attacker = await selfMadeAdmin(66);
-    w.setHeader(
-      await encryptedHeader(
+  test("recovery on a browser with no pin, or a first-use one, re-keys and keeps only the recovering passkey and its file", async () => {
+    for (const pinned of [false, true]) {
+      const w = await world();
+      const attacker = await selfMadeAdmin(66);
+      const planted = await signedVault(
         w.key,
-        await signedVault(
-          w.key,
-          w.context,
-          [w.admin.recipient, w.device, attacker.recipient],
-          attacker,
-          "change",
-          3,
-        ),
-        did,
-      ),
-    );
-    w.setCheckpoint(null);
-    await recoverConfirmed(w, await recoveryFor(w.key, w.context.vault));
-    const recovered = await lastStatement(w);
-    expect(recovered.epoch).toBe(2);
-    expect(recovered.statement).toMatchObject({ kind: "change", sequence: 4 });
-    expect(recovered.recipients).toEqual([w.admin.recipient]);
-    expect(w.revocations).toEqual([{ except: [w.admin.recipient.id] }]);
-  });
-
-  test("an unpinned checkpoint refuses a re-key the unlocking passkey didn't sign", async () => {
-    const w = await world();
-    const attacker = await selfMadeAdmin(67);
-    const rotated = new Uint8Array(32).fill(12);
-    const rekey = await signedVault(
-      rotated,
-      { ...w.context, epoch: 2 },
-      [w.device, attacker.recipient],
-      attacker,
-      "change",
-      3,
-    );
-    await expect(
-      verifyHeader(
-        rotated,
-        did,
-        await encryptedHeader(rotated, rekey, did),
-        refOf(w.device),
-        { vault: w.context.vault, epoch: 1 },
-      ),
-    ).rejects.toThrow("not signed by a trusted key");
+        w.context,
+        [
+          w.admin.recipient,
+          w.recovery.recipient,
+          w.device,
+          attacker.recipient,
+        ],
+        attacker,
+        "change",
+        3,
+      );
+      w.setHeader(await encryptedHeader(w.key, planted, did));
+      w.setCheckpoint(
+        pinned ? { ...savedCheckpoint(planted), trust: "tofu" } : null,
+      );
+      await recoverConfirmed(w);
+      const recovered = await lastStatement(w);
+      expect(recovered.epoch).toBe(2);
+      // Whoever planted the list held the old key, so the repair can't keep it.
+      await expect(
+        readVerifiedVaultRoot(w.key, did, w.header()),
+      ).rejects.toThrow();
+      expect(recovered.statement).toMatchObject({
+        kind: "change",
+        signer: w.recovery.recipient.id,
+        sequence: 4,
+      });
+      const kept = [w.admin.recipient.id, w.recovery.recipient.id].sort();
+      expect(recovered.recipients.map((r) => r.id).sort()).toEqual(kept);
+      expect(w.revocations).toEqual([{ except: expect.any(Array) }]);
+      const [selection] = w.revocations;
+      expect(
+        selection && "except" in selection && [...selection.except].sort(),
+      ).toEqual(kept);
+      expect(w.checkpoint()).toMatchObject({ epoch: 2, trust: "created" });
+      (await unlockVault(w.port)).runtime.lock();
+      expect(w.published).toHaveLength(1);
+    }
   });
 
   test("an older change signed by a still-pinned admin cannot be replayed", async () => {
@@ -383,159 +342,44 @@ describe("security review regressions", () => {
       3,
     );
     w.setHeader(await encryptedHeader(w.key, dropped, did));
-    w.setCheckpoint(checkpointOf(dropped));
+    w.setCheckpoint(savedCheckpoint(dropped));
     (await unlockVault(w.port)).runtime.lock();
     w.setHeader(older);
     await expect(unlockVault(w.port)).rejects.toThrow(
       "not signed by a trusted key",
     );
-    expect(pinnedOf(w.checkpoint())).toEqual(dropped.pinned);
+    expect(w.checkpoint()).toEqual(savedCheckpoint(dropped));
   });
 
-  test("a planted v2 root is never signed while signed access is off, and never accepted over v3 slots", async () => {
-    const key = new Uint8Array(32).fill(9);
-    const vault = crypto.randomUUID();
-    const user = await createAccessRecipient(prf(), "connected", did);
-    const attackerBox = sodium.crypto_box_seed_keypair(
-      new Uint8Array(32).fill(5),
-    );
-    const planted = {
-      credentialHash: encode(new Uint8Array(32).fill(1)),
-      publicKey: encode(attackerBox.publicKey),
-    };
-    let header = await legacyHeader(
-      key,
-      { vault, epoch: 1, recipients: [user, planted] },
-      did,
-    );
-    let checkpoint: CheckpointPolicy | null = { vault, epoch: 1 };
-    let writes = 0;
-    const port: UnlockPort = {
-      current: () => ({
-        userId: "u",
-        did,
-        credentialId: "connected",
-        sessionVersion: 1,
-      }),
-      checkpoint: async () => checkpoint,
-      saveCheckpoint: async (value) => {
-        checkpoint = value;
-      },
-      resolve: async () => ({ did, active: true, authorized: true }),
-      readHeader: async () => ({ header, cid: "cid" }),
-      publish: async (publishedKey, value) => {
-        writes++;
-        header = await encryptedHeader(publishedKey, value, did);
-      },
-      evaluatePrf: async () => prf(),
-      runtime: (session) => localRuntime(session),
-    };
-    (await unlockVault(port, {}, false)).runtime.lock();
-    expect(writes).toBe(0);
-    expect(pinnedOf(checkpoint)).toBeNull();
+  test("unsigned access planted over the slots is refused everywhere, and never republished", async () => {
     const w = await world();
     const frozen = w.enrolled.access.header;
-    w.setHeader(
-      await encryptedHeader(
-        w.key,
+    const planted = await recordOver(w.key, w.context, frozen, {
+      recipients: [
         {
-          ...w.context,
-          access: {
-            header: frozen,
-            metadata: {
-              recipients: [
-                {
-                  credentialHash: w.admin.recipient.id,
-                  publicKey: w.admin.recipient.boxPublicKey,
-                },
-                planted,
-              ],
-              accessCommitment: await accessHeaderCommitment(frozen),
-            },
-          },
+          credentialHash: w.admin.recipient.id,
+          publicKey: w.admin.recipient.boxPublicKey,
         },
-        did,
-      ),
-    );
-    w.setCheckpoint({ vault: w.context.vault, epoch: 1 });
-    await expect(unlockVault(w.port, {}, true)).rejects.toThrow(
-      "not signed by a trusted key",
-    );
+        {
+          credentialHash: encode(new Uint8Array(32).fill(1)),
+          publicKey: encode(new Uint8Array(32).fill(5)),
+        },
+      ],
+      accessCommitment: await accessHeaderCommitment(frozen),
+    });
+    w.setHeader(planted);
+    for (const checkpoint of [savedCheckpoint(w.enrolled), null]) {
+      w.setCheckpoint(checkpoint);
+      for (const options of [
+        {},
+        { recovery: w.file, sessionOnly: true },
+        { recovery: w.file, confirmRecovery: true },
+      ])
+        await expect(unlockVault(w.port, options)).rejects.toThrow();
+      expect(w.checkpoint()).toEqual(checkpoint);
+    }
     expect(w.published).toEqual([]);
-  });
-
-  test("with signed access off, recovery on a pinned device never downgrades a signed vault", async () => {
-    const w = await world();
-    const attackerBox = sodium.crypto_box_seed_keypair(
-      new Uint8Array(32).fill(5),
-    );
-    const frozen = w.enrolled.access.header;
-    w.setHeader(
-      await encryptedHeader(
-        w.key,
-        {
-          ...w.context,
-          access: {
-            header: frozen,
-            metadata: {
-              recipients: [
-                {
-                  credentialHash: w.admin.recipient.id,
-                  publicKey: w.admin.recipient.boxPublicKey,
-                },
-                {
-                  credentialHash: encode(new Uint8Array(32).fill(1)),
-                  publicKey: encode(attackerBox.publicKey),
-                },
-              ],
-              accessCommitment: await accessHeaderCommitment(frozen),
-            },
-          },
-        },
-        did,
-      ),
-    );
-    await expect(unlockVault(w.port, {}, false)).rejects.toThrow(
-      "not signed by a trusted key",
-    );
-    await recoverConfirmed(w, await recoveryFor(w.key, w.context.vault), false);
-    const repaired = await lastStatement(w);
-    expect(repaired.statement).toMatchObject({
-      kind: "change",
-      signer: w.admin.recipient.id,
-      sequence: 3,
-    });
-    expect(repaired.recipients).toEqual([w.admin.recipient]);
-    expect(repaired.epoch).toBe(2);
-    expect(pinnedOf(w.checkpoint())?.sequence).toBe(3);
-  });
-
-  test("an untrusted root's sequence can't block recovery", async () => {
-    const w = await world();
-    const intruder = await passkeyAdmin(
-      new Uint8Array(32).fill(4),
-      "intruder",
-      did,
-    );
-    w.setHeader(
-      await encryptedHeader(
-        w.key,
-        await signedVault(
-          w.key,
-          w.context,
-          [w.admin.recipient, intruder.recipient],
-          intruder,
-          "recover",
-          Number.MAX_SAFE_INTEGER,
-        ),
-        did,
-      ),
-    );
-    await recoverConfirmed(w, await recoveryFor(w.key, w.context.vault));
-    expect(await lastStatement(w)).toMatchObject({
-      epoch: 2,
-      statement: { kind: "change", sequence: 3 },
-    });
+    expect(w.revocations).toEqual([]);
   });
 
   test("recovery on a fresh browser caps an unpinned root's sequence", async () => {
@@ -551,46 +395,93 @@ describe("security review regressions", () => {
         await signedVault(
           w.key,
           w.context,
-          [w.admin.recipient, intruder.recipient],
+          [w.admin.recipient, w.recovery.recipient, intruder.recipient],
           intruder,
-          "recover",
+          "change",
           Number.MAX_SAFE_INTEGER,
         ),
         did,
       ),
     );
     w.setCheckpoint(null);
-    await recoverConfirmed(w, await recoveryFor(w.key, w.context.vault));
+    await recoverConfirmed(w);
     const recovered = await lastStatement(w);
     expect(recovered.statement).toMatchObject({
       kind: "change",
-      signer: w.admin.recipient.id,
+      signer: w.recovery.recipient.id,
       sequence: 2 ** 32 + 1,
     });
     expect(recovered.epoch).toBe(2);
-    expect(recovered.recipients).toEqual([w.admin.recipient]);
+    expect(recovered.recipients).toHaveLength(2);
   });
 
-  test("a pinned admin's v1 recovery keeps the key; a new passkey's asks, then starts over instead of listing itself under a `recover` other devices refuse", async () => {
+  test("on a trusted browser a new passkey joins with the file under the same key, nobody is dropped, and pinned devices follow", async () => {
     const w = await world();
-    const recovery = await recoveryFor(w.key, w.context.vault);
-    (await unlockVault(w.port, { recovery })).runtime.lock();
+    (await unlockVault(w.port, { recovery: w.file })).runtime.lock();
     expect(w.published).toEqual([]);
     const second = await passkeyAdmin(prf(), "second", did);
     w.setCredential("second");
-    await recoverConfirmed(w, recovery);
-    const started = await lastStatement(w);
-    expect(started).toMatchObject({
-      epoch: 2,
-      statement: { kind: "change", signer: second.recipient.id },
+    (await unlockVault(w.port, { recovery: w.file })).runtime.lock();
+    const joined = await lastStatement(w);
+    expect(joined).toMatchObject({
+      epoch: 1,
+      statement: {
+        kind: "change",
+        signer: w.recovery.recipient.id,
+        sequence: 3,
+      },
     });
-    expect(started.recipients).toEqual([second.recipient]);
-    expect(w.revocations).toEqual([{ except: [second.recipient.id] }]);
-    // The admin it replaced has no slot left to unlock with, rather than one under a statement its devices refuse.
-    w.setCredential("connected");
-    w.setCheckpoint(checkpointOf(w.enrolled));
-    await expect(unlockVault(w.port)).rejects.toThrow(
-      "isn’t in your notepad’s access",
+    expect(joined.recipients.map((r) => r.id).sort()).toEqual(
+      [
+        w.admin.recipient.id,
+        w.recovery.recipient.id,
+        w.device.id,
+        second.recipient.id,
+      ].sort(),
     );
+    expect(w.revocations).toEqual([]);
+    (await unlockVault(w.port)).runtime.lock();
+    w.setCredential("connected");
+    w.setCheckpoint(savedCheckpoint(w.enrolled));
+    (await unlockVault(w.port)).runtime.lock();
+  });
+
+  test("a recovery file for one session changes nothing about access and asks no passkey", async () => {
+    const w = await world();
+    const before = w.header();
+    w.setCheckpoint(null);
+    const { runtime } = await unlockVault(w.port, {
+      recovery: w.file,
+      sessionOnly: true,
+    });
+    const id = crypto.randomUUID();
+    await runtime.save({ id, path: "Here.mdx", source: "# Here", kind: "mdx" });
+    expect((await runtime.list())[0]?.origin).toMatchObject({ runs: true });
+    runtime.lock();
+    expect(w.header()).toBe(before);
+    expect(w.prompts()).toBe(0);
+    expect(w.published).toEqual([]);
+    // It signed nothing, so this browser still can't change access.
+    expect(w.checkpoint()).toMatchObject({ trust: "tofu" });
+  });
+
+  test("a recovery file that was replaced, or belongs to another notepad or account, opens nothing", async () => {
+    const w = await world();
+    const { file: replaced } = await createRecoverySeed(did, w.context.vault);
+    const cases: [RecoveryFile, string][] = [
+      [replaced, RECOVERY_SUPERSEDED],
+      [{ ...w.file, vault: crypto.randomUUID() }, "another vault"],
+      [{ ...w.file, did: "did:plc:other" }, "another vault"],
+    ];
+    for (const checkpoint of [savedCheckpoint(w.enrolled), null])
+      for (const [recovery, refusal] of cases) {
+        w.setCheckpoint(checkpoint);
+        for (const options of [{}, { sessionOnly: true }])
+          await expect(
+            unlockVault(w.port, { recovery, ...options }),
+          ).rejects.toThrow(refusal);
+        expect(w.checkpoint()).toEqual(checkpoint);
+      }
+    expect(w.published).toEqual([]);
   });
 });

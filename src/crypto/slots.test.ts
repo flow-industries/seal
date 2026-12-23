@@ -106,14 +106,12 @@ test("removed recipient and its old decrypted registry cannot unwrap a rotated k
   const revokedPrf = new Uint8Array(32).fill(8);
   const revoked = await createAccessRecipient(revokedPrf, "revoked", did);
   const before = await header(key, [retained.publicKey, revoked.publicKey]);
-  expect(
-    await unwrapAccessKey(before, revokedPrf, "revoked", did),
-  ).toEqual(key);
+  expect(await unwrapAccessKey(before, revokedPrf, "revoked", did)).toEqual(
+    key,
+  );
   const rotated = new Uint8Array(32).fill(19);
   const after = await header(rotated, [retained.publicKey]);
-  expect(await unwrapAccessKey(after, prf, "retained", did)).toEqual(
-    rotated,
-  );
+  expect(await unwrapAccessKey(after, prf, "retained", did)).toEqual(rotated);
   await expect(
     unwrapAccessKey(after, revokedPrf, "revoked", did),
   ).rejects.toThrow();

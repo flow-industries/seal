@@ -4,14 +4,7 @@ import { IDBKeyRange, indexedDB } from "fake-indexeddb";
 import sodium from "libsodium-wrappers-sumo";
 import { commitmentToAnySecret } from "../../tests/commitment-to-any-secret.ts";
 import {
-  NOTE_ORIGIN,
-  PASSKEY_RP_ID,
-  type SoftwarePasskey,
-  softwarePasskey,
-} from "../../tests/passkey-authenticator.ts";
-import {
   encryptedHeader,
-  legacyHeader,
   passkeyVault,
   signedVault,
 } from "../../tests/unlock-fixture.ts";
@@ -26,8 +19,7 @@ import {
   sealLinkHandoff,
   typedPairingCode,
 } from "../crypto/link.ts";
-import { passkeyRequestChallenge } from "../crypto/passkey-proof.ts";
-import { openAccessSlot, prfInput } from "../crypto/slots.ts";
+import { prfInput } from "../crypto/slots.ts";
 import { handedCheckpoint, LINK_UNVERIFIED } from "../device/client.ts";
 import { SyncFailure } from "../sync/records.ts";
 import {
@@ -36,7 +28,7 @@ import {
 } from "../sync/vault-transport.ts";
 import type { TrustLoss } from "../vault/session.ts";
 import { localRuntime } from "./local-runtime.ts";
-import type { NoteRuntime } from "./runtime.ts";
+import { type NoteRuntime, VaultMissingError } from "./runtime.ts";
 import {
   ALREADY_LISTED,
   addVaultRecipient,
@@ -44,6 +36,7 @@ import {
   type Checkpoint,
   type CheckpointPolicy,
   CONFIRM_EXPIRED,
+  type DeviceAddition,
   FIRST_USE_PIN,
   LINK_CHECK_FAILED,
   LINK_SECRET_MISMATCH,
@@ -51,12 +44,9 @@ import {
   LinkedWithCleanupError,
   LinkUnconfirmedError,
   linkedCheckpoint,
-  PASSKEY_REQUEST_EXPIRED,
   type RecipientRequest,
   type SeedUnlockPort,
   savedCheckpoint,
-  UNANCHORED_PASSKEY,
-  UNSIGNED_ACCESS,
   UNTRUSTED_PIN,
   type UnlockPort,
   unlockVault,
@@ -69,25 +59,14 @@ const did = "did:plc:link";
 const SECRET = "7K3M9QXZ";
 const prfFor = (fill: number) => new Uint8Array(32).fill(fill);
 
-/** A PDS holding one record, and a browser port for whichever passkey is connected. */
-async function fixture(initial?: {
-  key: Uint8Array;
-  header: VaultRecord;
-  checkpoint: CheckpointPolicy | null;
-}) {
-  const key = initial?.key ?? new Uint8Array(32).fill(9);
-  const created = initial
-    ? null
-    : await passkeyVault(key, did, prfFor(7), "connected");
-  const first = created
-    ? await encryptedHeader(key, created.state, did)
-    : initial?.header;
-  if (!first) throw new Error("Missing fixture header");
+/** An account's host holding one vault, and a browser port for whichever passkey answers. */
+async function fixture() {
+  const key = new Uint8Array(32).fill(9);
+  const { admin, state } = await passkeyVault(key, did, prfFor(7), "connected");
+  const first = await encryptedHeader(key, state, did);
   let header: VaultRecord = first;
   let cid = 1;
-  let checkpoint: CheckpointPolicy | null = created
-    ? savedCheckpoint(created.state)
-    : (initial?.checkpoint ?? null);
+  let checkpoint: CheckpointPolicy | null = savedCheckpoint(state);
   let credential = "connected";
   let prf = prfFor(7);
   const writes: VaultRecord[] = [];
@@ -101,19 +80,12 @@ async function fixture(initial?: {
   /** The next put is refused, as the PDS's swap check or a rate limit refuses one: nothing lands. */
   let refusedPut: Error | undefined;
   let readsSincePublish = 0;
-  const passkeys = new Map<string, SoftwarePasskey>();
   const port: UnlockPort = {
-    current: () => ({
-      userId: "u",
-      did,
-      credentialId: credential,
-      sessionVersion: 1,
-    }),
+    current: () => ({ did, sessionVersion: 1 }),
     checkpoint: async () => checkpoint,
     saveCheckpoint: async (value) => {
       checkpoint = value;
     },
-    resolve: async () => ({ did, active: true, authorized: true }),
     readHeader: async () => {
       readsSincePublish++;
       if (failNextRead) {
@@ -122,7 +94,7 @@ async function fixture(initial?: {
       }
       return { header, cid: `cid-${cid}` };
     },
-    // Like the SDK port, it reports `mayHaveLanded` only for a put that settled without a refusal.
+    // Like NOTE's port, it reports `mayHaveLanded` only for a put that settled without a refusal.
     publish: async (publishedKey, state, expectedCid, scope, mayHaveLanded) => {
       scopes.push(scope);
       readsSincePublish = 0;
@@ -148,26 +120,14 @@ async function fixture(initial?: {
     },
     evaluatePrf: async (input) => {
       expect(input).toEqual(await prfInput());
-      return prf.slice();
+      return { credentialId: credential, prf: prf.slice() };
     },
     runtime: (session) => localRuntime(session),
-    passkeys: {
-      rpId: PASSKEY_RP_ID,
-      origin: NOTE_ORIGIN,
-      registered: async () =>
-        [...passkeys.values()].map((passkey) => passkey.registered),
-    },
   };
   return {
     port,
-    /** Registers a passkey to the account at Flow ID, as a second device's passkey would be. */
-    async register(credentialId: string) {
-      const passkey = await softwarePasskey(credentialId);
-      passkeys.set(credentialId, passkey);
-      return passkey;
-    },
     key,
-    admin: created?.admin,
+    admin,
     header: () => header,
     setHeader: (value: VaultRecord) => {
       header = value;
@@ -206,8 +166,7 @@ function pinnedVault(f: Fixture): Checkpoint {
 }
 
 const DEVICE_ID = "00000000-0000-4000-8000-000000000001";
-const enabled = { devices: true, passkeys: true };
-/** What Flow ID approved and revoked; `approve` commits before it may fail, as a lost response would. */
+/** What NOTE approved and revoked; `approve` commits before it may fail, as a lost response would. */
 function grant(options: { lostAnswer?: boolean; revokeFails?: boolean } = {}) {
   const revoked: { deviceId?: string; recipientId: string }[] = [];
   const calls = { approved: 0, revokeAttempts: 0, revoked };
@@ -230,9 +189,9 @@ const committed = (recipient: VaultRecipient, kind = "device") => ({
   kind,
   label: recipient.label ?? "",
   boxPublicKey: recipient.boxPublicKey,
-  signPublicKey: recipient.signPublicKey ?? "",
+  signPublicKey: recipient.signPublicKey,
 });
-/** Each device's commitment to `SECRET`, as it registered it at Flow ID. */
+/** Each device's commitment to `SECRET`, as it registered it at NOTE. */
 const commitments = new Map<string, string>();
 async function device(fill = 3) {
   const seed = new Uint8Array(32).fill(fill);
@@ -248,8 +207,8 @@ function request(
   recipient: VaultRecipient,
   g = grant(),
   confirm: RecipientRequest["confirm"] = accept,
-  link: Partial<NonNullable<RecipientRequest["link"]>> = {},
-): RecipientRequest {
+  link: Partial<DeviceAddition["link"]> = {},
+): DeviceAddition & RecipientRequest {
   return {
     recipient,
     link: {
@@ -262,34 +221,17 @@ function request(
     confirm,
   };
 }
-/** A passkey request from `credentialId`'s own browser, asserted over the newcomer's keys. */
-async function enroll(
-  f: Fixture,
-  newcomer: VaultRecipient,
-  credentialId: string,
-  options: { issuedAt?: number; passkey?: SoftwarePasskey } = {},
-): Promise<RecipientRequest> {
-  const issuedAt = options.issuedAt ?? Date.now();
-  const passkey = options.passkey ?? (await f.register(credentialId));
-  return {
-    recipient: newcomer,
-    passkey: {
-      credentialId,
-      issuedAt,
-      assertion: await passkey.assert(
-        await passkeyRequestChallenge({
-          did,
-          boxPublicKey: newcomer.boxPublicKey,
-          signPublicKey: newcomer.signPublicKey ?? "",
-          issuedAt,
-        }),
-      ),
-    },
-    confirm: accept,
-  };
-}
 const add = (f: Fixture, value: RecipientRequest) =>
-  addVaultRecipient(f.port, value, enabled);
+  addVaultRecipient(f.port, value);
+/** The person's other passkey, which just answered on this device. */
+const enroll = (
+  credentialId: string,
+  fill: number,
+  label?: string,
+): RecipientRequest => ({
+  passkey: { credentialId, prf: prfFor(fill), label },
+  confirm: accept,
+});
 /** What the device client accepts: the statement that lists it, if the sealed handoff vouches for it. */
 async function handed(f: Fixture, seed: Uint8Array, secret = SECRET) {
   try {
@@ -307,41 +249,15 @@ function seedPort(
 ) {
   let saved = checkpoint;
   const port: SeedUnlockPort = {
-    current: () => ({ userId: "u", did, recipientId, sessionVersion: 1 }),
+    current: () => ({ did, recipientId, sessionVersion: 1 }),
     checkpoint: async () => saved,
     saveCheckpoint: async (value) => {
       saved = value;
     },
-    resolve: async () => ({ did, active: true, authorized: true }),
     readHeader: async () => ({ header: f.header(), cid: "cid" }),
   };
   return { port, saved: () => saved };
 }
-/** An unsigned (v2) vault this browser has opened before, so it holds a checkpoint without a pin. */
-async function legacyVault() {
-  const key = new Uint8Array(32).fill(9);
-  const admin = await passkeyAdmin(prfFor(7), "connected", did);
-  const vault = crypto.randomUUID();
-  return fixture({
-    key,
-    header: await legacyHeader(
-      key,
-      {
-        vault,
-        epoch: 1,
-        recipients: [
-          {
-            credentialHash: admin.recipient.id,
-            publicKey: admin.recipient.boxPublicKey,
-          },
-        ],
-      },
-      did,
-    ),
-    checkpoint: { vault, epoch: 1, pinned: null },
-  });
-}
-
 describe("linking a device", () => {
   test("an admin's change lists the device and hands it the pin through its sealed handoff", async () => {
     const f = await fixture();
@@ -354,7 +270,6 @@ describe("linking a device", () => {
     expect(g.calls).toMatchObject({ approved: 1, revoked: [] });
     expect(f.writes).toHaveLength(1);
     const { metadata } = await readVerifiedVaultRoot(f.key, did, f.header());
-    if (!("version" in metadata)) throw new Error("Expected signed access");
     expect(metadata.statement).toMatchObject({ kind: "change", sequence: 2 });
     expect(
       metadata.recipients.find((entry) => entry.id === recipient.id),
@@ -365,13 +280,13 @@ describe("linking a device", () => {
     expect(pinnedVault(f).pinned).toEqual(pin?.pinned);
     const { port, saved } = seedPort(f, recipient.id, pin);
     (await unlockVaultWithSeed(port, seed)).runtime.lock();
-    if (!pin || !f.admin) throw new Error("Missing handoff");
+    if (!pin) throw new Error("Missing handoff");
     const { runners, ...checkpoint } = pin;
     expect(saved()).toEqual(checkpoint);
     expect(runners).toEqual([
       {
         recipientId: f.admin.recipient.id,
-        signPublicKey: f.admin.recipient.signPublicKey ?? "",
+        signPublicKey: f.admin.recipient.signPublicKey,
       },
     ]);
     expect(await handed(f, seed, "7K3M9QXY")).toBeNull();
@@ -380,7 +295,6 @@ describe("linking a device", () => {
   test("the person sees everyone the change carries, marked against this browser's earlier pin, and can stop it", async () => {
     const f = await fixture();
     const owner = f.admin;
-    if (!owner) throw new Error("Missing owner");
     const { recipient } = await device();
     const other = await device(5);
     await add(f, request(other.recipient));
@@ -512,7 +426,6 @@ describe("linking a device", () => {
     test("a read-back signed by an admin the pin doesn't name is never taken as linked", async () => {
       const f = await fixture();
       const owner = f.admin;
-      if (!owner) throw new Error("Missing owner");
       const intruder = await passkeyAdmin(prfFor(4), "intruder", did);
       const { recipient } = await device();
       // Someone holding the vault key lists the device under an admin of their own.
@@ -544,46 +457,6 @@ describe("linking a device", () => {
       expect(outcome).toBeInstanceOf(LinkUnconfirmedError);
       expect(g.calls).toMatchObject({ approved: 1, revokeAttempts: 0 });
     });
-    test("a legacy co-passkey's landed change reads back against the upgrade it was signed over", async () => {
-      const key = new Uint8Array(32).fill(9);
-      const owner = await passkeyAdmin(prfFor(7), "connected", did);
-      const co = await passkeyAdmin(prfFor(8), "co", did);
-      const legacyCo = {
-        id: co.recipient.id,
-        kind: "passkey" as const,
-        role: "admin" as const,
-        boxPublicKey: co.recipient.boxPublicKey,
-      };
-      const vault = crypto.randomUUID();
-      const state = await signedVault(
-        key,
-        { did, vault, epoch: 1 },
-        [owner.recipient, legacyCo],
-        owner,
-        "migrate",
-      );
-      const f = await fixture({
-        key,
-        header: await encryptedHeader(key, state, did),
-        checkpoint: savedCheckpoint(state),
-      });
-      f.connect("co", 8);
-      const { recipient } = await device();
-      const publish = f.port.publish;
-      let publishes = 0;
-      // The first publish is the co-passkey's upgrade; the second, the change, lands and loses its answer.
-      f.port.publish = async (...args: Parameters<UnlockPort["publish"]>) => {
-        if (++publishes === 2) f.loseNextAnswer(dropped(), true);
-        return publish(...args);
-      };
-      const g = grant();
-      const outcome = await add(f, request(recipient, g)).catch(
-        (error: Error) => error,
-      );
-      expect(f.writes).toHaveLength(2);
-      expect(outcome).toBeInstanceOf(LinkedWithCleanupError);
-      expect(g.calls).toMatchObject({ approved: 1, revokeAttempts: 0 });
-    });
     test.each([true, false])(
       "keeps the approval and says it couldn't confirm when the vault can't be read back either (landed: %p)",
       async (lands) => {
@@ -601,7 +474,7 @@ describe("linking a device", () => {
       },
     );
   });
-  test("refuses before any approval: a forged id, an agent, a listed device, a full vault or switched-off linking", async () => {
+  test("refuses before any approval: a forged id, an agent, a listed device or a full vault", async () => {
     const f = await fixture();
     const { recipient } = await device();
     const g = grant();
@@ -615,12 +488,6 @@ describe("linking a device", () => {
     await expect(add(f, request(agent, g))).rejects.toThrow(
       "Invalid vault recipient request",
     );
-    await expect(
-      addVaultRecipient(f.port, request(recipient, g), {
-        devices: false,
-        passkeys: true,
-      }),
-    ).rejects.toThrow("Vault linking is off");
     await add(f, request(recipient));
     await expect(add(f, request(recipient, g))).rejects.toThrow(ALREADY_LISTED);
     const full = await fixture();
@@ -632,67 +499,24 @@ describe("linking a device", () => {
     expect(g.calls.approved).toBe(0);
     // Filling the vault runs two Argon2id commitments per device.
   }, 30_000);
-  test("an unsigned vault is refused, never migrated by a link", async () => {
-    const f = await legacyVault();
-    const { recipient } = await device();
+  test("an account with no notepad, or whose notepad is gone, approves nothing", async () => {
+    const f = await fixture();
     const g = grant();
-    await expect(add(f, request(recipient, g))).rejects.toThrow(
-      UNSIGNED_ACCESS,
-    );
-    expect(f.writes).toHaveLength(0);
+    const { recipient } = await device();
+    const port: UnlockPort = { ...f.port, readHeader: async () => null };
+    for (const [checkpoint, held] of [
+      [f.checkpoint(), true],
+      [null, false],
+    ] as const) {
+      f.setCheckpoint(checkpoint);
+      const failure = await addVaultRecipient(
+        port,
+        request(recipient, g),
+      ).catch((error: Error) => error);
+      expect(failure).toBeInstanceOf(VaultMissingError);
+      expect(failure).toMatchObject({ held });
+    }
     expect(g.calls.approved).toBe(0);
-  });
-  test("a legacy co-passkey publishes its own upgrade before the change, so pinned devices follow both", async () => {
-    const key = new Uint8Array(32).fill(9);
-    const owner = await passkeyAdmin(prfFor(7), "connected", did);
-    const co = await passkeyAdmin(prfFor(8), "co", did);
-    const legacyCo = {
-      id: co.recipient.id,
-      kind: "passkey" as const,
-      role: "admin" as const,
-      boxPublicKey: co.recipient.boxPublicKey,
-    };
-    const vault = crypto.randomUUID();
-    const state = await signedVault(
-      key,
-      { did, vault, epoch: 1 },
-      [owner.recipient, legacyCo],
-      owner,
-      "migrate",
-    );
-    const f = await fixture({
-      key,
-      header: await encryptedHeader(key, state, did),
-      checkpoint: savedCheckpoint(state),
-    });
-    f.connect("co", 8);
-    const { seed, recipient } = await device();
-    await add(f, request(recipient));
-    expect(f.writes).toHaveLength(2);
-    // The upgrade and the change both keep the key, so neither moves a chunk.
-    expect(f.scopes).toEqual(["root", "root"]);
-    const { metadata } = await readVerifiedVaultRoot(key, did, f.header());
-    if (!("version" in metadata)) throw new Error("Expected signed access");
-    expect(metadata.statement).toMatchObject({
-      kind: "change",
-      sequence: 3,
-      signer: co.recipient.id,
-    });
-    expect(await handed(f, seed)).not.toBeNull();
-    const upgrade = f.writes[0];
-    if (!upgrade) throw new Error("Missing upgrade");
-    const latest = f.header();
-    f.connect("connected", 7);
-    f.setCheckpoint(savedCheckpoint(state));
-    f.setHeader(upgrade);
-    (await unlockVault(f.port)).runtime.lock();
-    f.setHeader(latest);
-    (await unlockVault(f.port)).runtime.lock();
-    // A device that slept through the upgrade can't follow the co-passkey's change: the known multi-hop gap.
-    f.setCheckpoint(savedCheckpoint(state));
-    await expect(unlockVault(f.port)).rejects.toThrow(
-      "not signed by a trusted key",
-    );
   });
 });
 
@@ -701,7 +525,6 @@ describe("a linked device's runner", () => {
   async function linkedVault() {
     const f = await fixture();
     const owner = f.admin;
-    if (!owner) throw new Error("Missing owner");
     const intruder = await passkeyAdmin(prfFor(4), "intruder", did);
     const { seed, recipient } = await device();
     const enrolled = await signedVault(
@@ -742,7 +565,7 @@ describe("a linked device's runner", () => {
             ...(runners && {
               runners: runners.map((admin) => ({
                 recipientId: admin.id,
-                signPublicKey: admin.signPublicKey ?? "",
+                signPublicKey: admin.signPublicKey,
               })),
             }),
           },
@@ -857,7 +680,6 @@ describe("attacks on linking", () => {
   test("a browser with no earlier pin, or only one it took on first use, can't re-sign a planted root into every pinned device", async () => {
     const f = await fixture();
     const owner = f.admin;
-    if (!owner) throw new Error("Missing owner");
     const pinned = f.checkpoint();
     const vault = pinnedVault(f).vault;
     const intruder = await passkeyAdmin(prfFor(4), "intruder", did);
@@ -923,7 +745,7 @@ describe("attacks on linking", () => {
     const g = grant();
     const unanswered = request(recipient, g, () => new Promise(() => {}));
     await expect(
-      addVaultRecipient(f.port, unanswered, enabled, 20),
+      addVaultRecipient(f.port, unanswered, 20),
     ).rejects.toThrow(CONFIRM_EXPIRED);
     expect(g.calls.approved).toBe(0);
     expect(f.header()).toBe(before);
@@ -940,8 +762,7 @@ describe("attacks on linking", () => {
     };
     const outcome = await addVaultRecipient(
       port,
-      request(recipient, g),
-      enabled,
+      request(recipient, g)
     ).catch((error: Error) => error);
     expect(outcome).toBeInstanceOf(LinkedWithCleanupError);
     expect(outcome).toMatchObject({ deviceId: DEVICE_ID });
@@ -953,7 +774,7 @@ describe("attacks on linking", () => {
     const { seed, recipient } = await device();
     await add(f, request(recipient));
     const linked = await readVerifiedVaultRoot(f.key, did, f.header());
-    if (!("version" in linked.metadata) || !linked.metadata.link)
+    if (!linked.metadata.link)
       throw new Error("Expected a handoff");
     const { link, ...stripped } = linked.metadata;
     expect(link.trust).toBe("handed");
@@ -1011,8 +832,6 @@ describe("attacks on linking", () => {
     const { seed, recipient } = await device();
     await add(f, request(recipient));
     const real = await readVerifiedVaultRoot(f.key, did, f.header());
-    if (!("version" in real.metadata))
-      throw new Error("Expected signed access");
     const intruder = await passkeyAdmin(prfFor(4), "intruder", did);
     const forged = await signedVault(
       f.key,
@@ -1041,77 +860,57 @@ describe("attacks on linking", () => {
   });
 });
 
-describe("admin-signed passkey enrollment", () => {
-  test("a pinned admin lists a new passkey that then unlocks on its own, and pinned devices accept the change", async () => {
+describe("adding another passkey", () => {
+  test("a pinned admin lists the passkey that answered, which then unlocks on its own, and pinned browsers accept the change", async () => {
     const f = await fixture();
     const newcomer = await passkeyAdmin(prfFor(8), "newcomer", did);
     const pinBefore = f.checkpoint();
-    await add(f, await enroll(f, newcomer.recipient, "newcomer"));
+    expect(await add(f, enroll("newcomer", 8, "Phone"))).toEqual({
+      deviceId: undefined,
+    });
     expect(f.writes).toHaveLength(1);
+    expect(f.scopes).toEqual(["root"]);
     const { metadata } = await readVerifiedVaultRoot(f.key, did, f.header());
-    if (!("version" in metadata)) throw new Error("Expected signed access");
     expect(metadata.statement).toMatchObject({ kind: "change", sequence: 2 });
+    expect(metadata.link).toBeUndefined();
+    expect(metadata.recipients).toContainEqual({
+      ...newcomer.recipient,
+      label: "Phone",
+    });
     f.connect("newcomer", 8);
     (await unlockVault(f.port)).runtime.lock();
     f.connect("connected", 7);
     f.setCheckpoint(pinBefore);
     (await unlockVault(f.port)).runtime.lock();
-    await expect(
-      add(f, await enroll(f, newcomer.recipient, "newcomer")),
-    ).rejects.toThrow(ALREADY_LISTED);
+    await expect(add(f, enroll("newcomer", 8))).rejects.toThrow(ALREADY_LISTED);
     expect(f.writes).toHaveLength(1);
   });
-  test("a passkey comes without a Flow ID approval, a device never comes without one, and enrollment can be switched off", async () => {
+  test("a passkey that isn't in the vault can't add itself", async () => {
     const f = await fixture();
-    const newcomer = await passkeyAdmin(prfFor(8), "newcomer", did);
-    const { recipient } = await device();
-    const g = grant();
-    const enrollment = await enroll(f, newcomer.recipient, "newcomer");
-    for (const invalid of [
-      { ...request(recipient, g), recipient: newcomer.recipient },
-      { ...enrollment, link: request(recipient, g).link },
-      { ...request(recipient, g), passkey: enrollment.passkey },
-      { recipient, confirm: accept },
-      { recipient: newcomer.recipient, confirm: accept },
-      {
-        ...enrollment,
-        recipient: { ...newcomer.recipient, signPublicKey: undefined },
-      },
-    ])
-      await expect(add(f, invalid)).rejects.toThrow(
-        "Invalid vault recipient request",
-      );
-    await expect(
-      addVaultRecipient(f.port, enrollment, { devices: true, passkeys: false }),
-    ).rejects.toThrow("Vault linking is off");
-    expect(g.calls.approved).toBe(0);
+    f.connect("newcomer", 8);
+    await expect(add(f, enroll("newcomer", 8))).rejects.toThrow(
+      "cannot unlock the vault",
+    );
     expect(f.writes).toHaveLength(0);
   });
-  test("the release's own switches link a device and enroll a passkey", async () => {
+  test("a browser that only trusts its pin on first use adds nobody, and neither does one the person stopped", async () => {
     const f = await fixture();
-    const { seed, recipient } = await device();
-    const g = grant();
-    await addVaultRecipient(f.port, request(recipient, g));
-    expect(g.calls.approved).toBe(1);
-    expect(await handed(f, seed)).not.toBeNull();
-    const newcomer = await passkeyAdmin(prfFor(8), "newcomer", did);
-    await addVaultRecipient(
-      f.port,
-      await enroll(f, newcomer.recipient, "newcomer"),
-    );
-    expect(f.writes).toHaveLength(2);
-    const { metadata } = await readVerifiedVaultRoot(f.key, did, f.header());
-    if (!("version" in metadata)) throw new Error("Expected signed access");
-    expect(metadata.recipients.map((listed) => listed.id)).toEqual(
-      expect.arrayContaining([recipient.id, newcomer.recipient.id]),
-    );
-  });
-  test("an unsigned vault refuses enrollment rather than adding an unsigned slot", async () => {
-    const f = await legacyVault();
-    const newcomer = await passkeyAdmin(prfFor(8), "newcomer", did);
+    const { port, calls } = counted(f);
+    const pinned = pinnedVault(f);
+    f.setCheckpoint({ ...pinned, trust: "tofu" });
     await expect(
-      add(f, await enroll(f, newcomer.recipient, "newcomer")),
-    ).rejects.toThrow(UNSIGNED_ACCESS);
+      addVaultRecipient(port, enroll("newcomer", 8)),
+    ).rejects.toThrow(UNTRUSTED_PIN);
+    expect(calls.prompts).toBe(0);
+    f.setCheckpoint(pinned);
+    await expect(
+      addVaultRecipient(port, {
+        ...enroll("newcomer", 8),
+        confirm: async () => {
+          throw new Error("Cancelled");
+        },
+      }),
+    ).rejects.toThrow("Cancelled");
     expect(f.writes).toHaveLength(0);
   });
 });
@@ -1128,169 +927,17 @@ function counted(f: Fixture) {
   };
   return { port, calls };
 }
-/** What a phisher can make: keys of their own for any credential id, asserted by any key they hold. */
-async function phished(
-  credentialId: string,
-  signer: SoftwarePasskey,
-  options: { origin?: string } = {},
-) {
-  const admin = await passkeyAdmin(prfFor(66), credentialId, did);
-  const issuedAt = Date.now();
-  const request: RecipientRequest = {
-    recipient: admin.recipient,
-    passkey: {
-      credentialId,
-      issuedAt,
-      assertion: await signer.assert(
-        await passkeyRequestChallenge({
-          did,
-          boxPublicKey: admin.recipient.boxPublicKey,
-          signPublicKey: admin.recipient.signPublicKey ?? "",
-          issuedAt,
-        }),
-        options.origin ? { origin: options.origin } : {},
-      ),
-    },
-    confirm: accept,
-  };
-  return { admin, request };
-}
-
-describe("a passkey request counts only when a passkey on this account made it", () => {
-  test("a link a phisher makes up enrolls nothing, and fails before any unlock", async () => {
-    const f = await fixture();
-    const own = await f.register("own-second-passkey");
-    const { port, calls } = counted(f);
-    const before = f.header();
-    const attacker = await softwarePasskey("AnyCredentialIdTheAttackerLikes");
-    const cases: [string, RecipientRequest, string][] = [];
-    const bare = await phished("AnyCredentialIdTheAttackerLikes", attacker);
-    cases.push([
-      "raw keys and no assertion, as requests once carried",
-      { recipient: bare.admin.recipient, confirm: accept },
-      "Invalid vault recipient request",
-    ]);
-    cases.push([
-      "an assertion by a passkey Flow ID doesn't list",
-      bare.request,
-      UNANCHORED_PASSKEY,
-    ]);
-    cases.push([
-      "the attacker's key claiming a listed credential id",
-      (await phished("own-second-passkey", attacker)).request,
-      UNANCHORED_PASSKEY,
-    ]);
-    const genuine = await enroll(
-      f,
-      (await passkeyAdmin(prfFor(8), "own-second-passkey", did)).recipient,
-      "own-second-passkey",
-      { passkey: own },
-    );
-    const swapped = await passkeyAdmin(prfFor(66), "own-second-passkey", did);
-    cases.push([
-      "the owner's genuine assertion with the attacker's keys swapped in",
-      { ...genuine, recipient: swapped.recipient },
-      UNANCHORED_PASSKEY,
-    ]);
-    cases.push([
-      "the owner's passkey asserting on another site",
-      (
-        await phished("own-second-passkey", own, {
-          origin: "https://other.example",
-        })
-      ).request,
-      UNANCHORED_PASSKEY,
-    ]);
-    cases.push([
-      "a request older than ten minutes",
-      await enroll(
-        f,
-        (await passkeyAdmin(prfFor(8), "own-second-passkey", did)).recipient,
-        "own-second-passkey",
-        { passkey: own, issuedAt: Date.now() - 11 * 60_000 },
-      ),
-      PASSKEY_REQUEST_EXPIRED,
-    ]);
-    cases.push([
-      "a request with no time at all",
-      await enroll(
-        f,
-        (await passkeyAdmin(prfFor(8), "own-second-passkey", did)).recipient,
-        "own-second-passkey",
-        { passkey: own, issuedAt: Number.NaN },
-      ),
-      PASSKEY_REQUEST_EXPIRED,
-    ]);
-    cases.push([
-      "a request dated in the future",
-      await enroll(
-        f,
-        (await passkeyAdmin(prfFor(8), "own-second-passkey", did)).recipient,
-        "own-second-passkey",
-        { passkey: own, issuedAt: Date.now() + 5 * 60_000 },
-      ),
-      PASSKEY_REQUEST_EXPIRED,
-    ]);
-    for (const [name, request, refusal] of cases)
-      expect([
-        name,
-        await addVaultRecipient(port, request, enabled).then(
-          () => "enrolled",
-          (error: Error) => error.message,
-        ),
-      ]).toEqual([name, refusal]);
-    await expect(
-      addVaultRecipient({ ...port, passkeys: undefined }, genuine, enabled),
-    ).rejects.toThrow(UNANCHORED_PASSKEY);
-    expect(calls.prompts).toBe(0);
-    expect(f.writes).toHaveLength(0);
-    expect(f.header()).toBe(before);
-    // The attacker's box key opens no slot in the record it can read.
-    await expect(
-      openAccessSlot(
-        { accessSalt: before.accessSalt, access: before.access },
-        { publicKey: new Uint8Array(32), privateKey: new Uint8Array(32) },
-        did,
-      ),
-    ).rejects.toThrow();
-  });
-  test("the owner's own second passkey, listed at Flow ID, is enrolled with one unlock", async () => {
-    const f = await fixture();
-    const { port, calls } = counted(f);
-    const newcomer = await passkeyAdmin(prfFor(8), "own-second-passkey", did);
-    await addVaultRecipient(
-      port,
-      await enroll(f, newcomer.recipient, "own-second-passkey"),
-      enabled,
-    );
-    expect(calls.prompts).toBe(1);
-    expect(f.writes).toHaveLength(1);
-  });
-  test("a session thief can read Flow ID's list but can't assert for any passkey on it", async () => {
-    const f = await fixture();
-    await f.register("own-second-passkey");
-    const listed = await f.port.passkeys?.registered();
-    expect(listed?.map((passkey) => passkey.credentialId)).toEqual([
-      "own-second-passkey",
-    ]);
-    const thief = await softwarePasskey("own-second-passkey");
-    const { request } = await phished("own-second-passkey", thief);
-    await expect(add(f, request)).rejects.toThrow(UNANCHORED_PASSKEY);
-    expect(f.writes).toHaveLength(0);
-  });
-});
-
-describe("Flow ID knows the user code but never the device's secret", () => {
-  test("Flow ID can't hand the device a vault of its own: no handoff it can seal verifies without the secret", async () => {
+describe("NOTE knows the user code but never the device's secret", () => {
+  test("NOTE can't hand the device a vault of its own: no handoff it can seal verifies without the secret", async () => {
     const seed = new Uint8Array(32).fill(3);
     const device = await createSeedRecipient(seed, "device", "Laptop");
     const keyX = new Uint8Array(32).fill(77);
-    const flowId = await passkeyAdmin(prfFor(5), "flow-id", did);
+    const server = await passkeyAdmin(prfFor(5), "server", did);
     const state = await signedVault(
       keyX,
       { did, vault: crypto.randomUUID(), epoch: 1 },
-      [flowId.recipient, device],
-      flowId,
+      [server.recipient, device],
+      server,
       "create",
     );
     const substitute = async (link: LinkHandoff) => ({
@@ -1306,7 +953,7 @@ describe("Flow ID knows the user code but never the device's secret", () => {
         did,
       ),
     });
-    // Flow ID issued the user code and saw it in plaintext; typed as the device code, it is still never the key.
+    // NOTE issued the user code and saw it in plaintext; typed as the device code, it is still never the key.
     await expect(
       sealLinkHandoff(
         { secret: typedPairingCode("BCDF-GHJK"), did, recipient: device },
@@ -1332,7 +979,7 @@ describe("Flow ID knows the user code but never the device's secret", () => {
         ?.vault,
     ).toBe(state.vault);
   });
-  test("keys Flow ID swaps into lookup don't match the typed secret, so nothing is approved or unlocked", async () => {
+  test("keys NOTE swaps into lookup don't match the typed secret, so nothing is approved or unlocked", async () => {
     const f = await fixture();
     const { recipient } = await device();
     const swapped = await createSeedRecipient(
@@ -1342,7 +989,7 @@ describe("Flow ID knows the user code but never the device's secret", () => {
     );
     const { port, calls } = counted(f);
     const g = grant();
-    // Swapped keys under the device's real commitment, or under one Flow ID made for a secret of its own.
+    // Swapped keys under the device's real commitment, or under one NOTE made for a secret of its own.
     for (const commitment of [
       commitments.get(recipient.id) ?? "",
       await linkCommitment("55555555", committed(swapped)),
@@ -1350,22 +997,20 @@ describe("Flow ID knows the user code but never the device's secret", () => {
       await expect(
         addVaultRecipient(
           port,
-          request(swapped, g, accept, { commitment }),
-          enabled,
+          request(swapped, g, accept, { commitment })
         ),
       ).rejects.toThrow(LINK_SECRET_MISMATCH);
     await expect(
       addVaultRecipient(
         port,
-        request(recipient, g, accept, { secret: "7K3M9QXY" }),
-        enabled,
+        request(recipient, g, accept, { secret: "7K3M9QXY" })
       ),
     ).rejects.toThrow(LINK_SECRET_MISMATCH);
     expect(calls.prompts).toBe(0);
     expect(g.calls.approved).toBe(0);
     expect(f.writes).toHaveLength(0);
   });
-  test("a user code typed as the device code matches nothing, not even a commitment Flow ID made to it under its own keys", async () => {
+  test("a user code typed as the device code matches nothing, not even a commitment NOTE made to it under its own keys", async () => {
     const f = await fixture();
     const swapped = await createSeedRecipient(
       new Uint8Array(32).fill(44),
@@ -1382,8 +1027,7 @@ describe("Flow ID knows the user code but never the device's secret", () => {
           request(swapped, g, accept, {
             secret: typed,
             commitment: await commitmentToAnySecret(typed, committed(swapped)),
-          }),
-          enabled,
+          })
         ),
       ).rejects.toThrow(LINK_SECRET_MISMATCH);
     }
@@ -1391,19 +1035,18 @@ describe("Flow ID knows the user code but never the device's secret", () => {
     expect(g.calls.approved).toBe(0);
     expect(f.writes).toHaveLength(0);
   });
-  test("a kind or label Flow ID rewrites in lookup doesn't match the commitment, so the user's agent can't pass as a device", async () => {
+  test("a kind or label NOTE rewrites in lookup doesn't match the commitment, so the user's agent can't pass as a device", async () => {
     const f = await fixture();
     const seed = new Uint8Array(32).fill(3);
     const agent = await createSeedRecipient(seed, "device", "Build agent");
     const { port, calls } = counted(f);
     const g = grant();
-    // The agent committed as an agent; Flow ID tells the tab it is a device.
+    // The agent committed as an agent; NOTE tells the tab it is a device.
     const asAgent = await linkCommitment(SECRET, committed(agent, "agent"));
     await expect(
       addVaultRecipient(
         port,
-        request(agent, g, accept, { commitment: asAgent }),
-        enabled,
+        request(agent, g, accept, { commitment: asAgent })
       ),
     ).rejects.toThrow(LINK_SECRET_MISMATCH);
     // A device that committed to one label, enrolled under another.
@@ -1413,8 +1056,7 @@ describe("Flow ID knows the user code but never the device's secret", () => {
         port,
         request({ ...agent, label: "Your MacBook" }, g, accept, {
           commitment: named,
-        }),
-        enabled,
+        })
       ),
     ).rejects.toThrow(LINK_SECRET_MISMATCH);
     expect(calls.prompts).toBe(0);
@@ -1431,7 +1073,7 @@ describe("Flow ID knows the user code but never the device's secret", () => {
     });
     try {
       await expect(
-        addVaultRecipient(port, request(recipient, g), enabled),
+        addVaultRecipient(port, request(recipient, g)),
       ).rejects.toThrow(LINK_CHECK_FAILED);
     } finally {
       failing.mockRestore();

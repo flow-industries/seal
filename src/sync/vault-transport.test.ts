@@ -1,29 +1,27 @@
 import { describe, expect, test } from "bun:test";
-import {
-  createNoteDeviceTransport,
-  type NoteDeviceCredentialStore,
-  NoteTransportError,
-} from "@flow-industries/id";
 import Dexie from "dexie";
 import { IDBKeyRange, indexedDB } from "fake-indexeddb";
-import { z } from "zod";
-import { passkeyVault, signedVault } from "../../tests/unlock-fixture.ts";
+import {
+  memoryPds,
+  passkeyVault,
+  signedVault,
+} from "../../tests/unlock-fixture.ts";
 import { SYNC_BLOCKED, SYNC_LOCKED, SYNC_PENDING } from "../app/runtime.ts";
 import { synchronizedRuntime } from "../app/synchronized-runtime.ts";
 import {
   createSeedRecipient,
   type PinnedAccess,
   passkeyAdmin,
-  type RecipientRef,
 } from "../crypto/access.ts";
 import { signEntry } from "../crypto/authorship.ts";
 import {
   decryptContainerChunks,
   decryptContainerRoot,
-  encryptContainer,
   JOURNAL_PLAINTEXT_BYTES,
 } from "../crypto/container.ts";
 import { createVaultKey } from "../crypto/index.ts";
+import { deviceVaultRpc } from "../note/device.ts";
+import { type DeviceCredentialStore, NoteError } from "../note/types.ts";
 import { createSession } from "../vault/session.ts";
 import { VaultDatabase } from "../vault/storage.ts";
 import { SyncFailure } from "./records.ts";
@@ -37,11 +35,7 @@ import {
 import {
   staysJournal,
   transientFailure,
-  type VaultRecord,
   VaultTransport,
-  type VaultTransportRpc,
-  vaultBlobSchema,
-  vaultRecordSchema,
 } from "./vault-transport.ts";
 
 Dexie.dependencies.indexedDB = indexedDB;
@@ -58,78 +52,13 @@ async function fixture() {
     "credential",
     vault,
   );
-  let stored: { cid: string; uri: string; value: VaultRecord } | null = null;
-  const blobs = new Map<string, Uint8Array>();
-  let commits = 0;
-  let uploads = 0;
-  let puts = 0;
-  let beforePut: (() => Promise<void>) | null = null;
-  const uri = `at://${did}/industries.flow.note.vault/vault`;
-  const rpc: VaultTransportRpc = {
-    async records(operation) {
-      if (operation.method === "read") {
-        if (!stored) throw { code: "NOTE_NOT_FOUND", status: 404 };
-        return structuredClone(stored);
-      }
-      puts++;
-      if (beforePut) {
-        const run = beforePut;
-        beforePut = null;
-        await run();
-      }
-      if ((stored?.cid ?? null) !== operation.swapRecord)
-        throw { code: "CONFLICT", status: 409 };
-      stored = {
-        cid: `cid-${++commits}`,
-        uri,
-        value: structuredClone(operation.record),
-      };
-      return { cid: stored.cid, uri };
-    },
-    async upload(bytes) {
-      uploads++;
-      const cid = crypto.randomUUID();
-      blobs.set(cid, bytes.slice());
-      return {
-        blob: {
-          $type: "blob",
-          ref: { $link: cid },
-          mimeType: "application/octet-stream",
-          size: bytes.length,
-        },
-      };
-    },
-    async download(cid) {
-      const bytes = blobs.get(cid);
-      if (!bytes) throw new Error("Missing blob");
-      return bytes.slice();
-    },
-  };
-  return {
-    key,
-    did,
-    vault,
-    admin,
-    state,
-    rpc,
-    blobs,
-    get stored() {
-      return stored;
-    },
-    get uploads() {
-      return uploads;
-    },
-    get puts() {
-      return puts;
-    },
-    duringPut(run: () => Promise<void>) {
-      beforePut = run;
-    },
-  };
+  return Object.assign(memoryPds(did), { key, did, vault, admin, state });
 }
-test("SDK missing-vault code supports setup and readback verifies the padded snapshot", async () => {
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+const optionsOf = (f: Fixture) => ({ ...f, ...f.state });
+test("a missing vault can be set up, and readback verifies the padded snapshot", async () => {
   const f = await fixture();
-  const adapter = new VaultTransport(f.rpc, { ...f, ...f.state });
+  const adapter = new VaultTransport(f.rpc, optionsOf(f));
   const result = await adapter.writeSnapshot([], null);
   expect(await adapter.readSnapshot()).toEqual({
     cid: result.cid,
@@ -146,13 +75,17 @@ test("SDK missing-vault code supports setup and readback verifies the padded sna
 });
 test("chunk corruption is rejected before snapshot ingest", async () => {
   const f = await fixture();
-  const adapter = new VaultTransport(f.rpc, { ...f, ...f.state });
-  await adapter.writeSnapshot([], null);
+  const writer = new VaultTransport(f.rpc, optionsOf(f));
+  await writer.writeSnapshot([], null);
+  writer.stop();
   const bytes = f.blobs.values().next().value;
   if (!bytes) throw new Error("Missing test chunk");
   bytes[200] ^= 1;
-  await expect(adapter.readSnapshot()).rejects.toThrow();
-  adapter.stop();
+  const reader = new VaultTransport(f.rpc, optionsOf(f));
+  await expect(reader.readSnapshot()).rejects.toThrow(
+    "Couldn’t verify your notepad",
+  );
+  await expect(reader.writeSnapshot([], null)).rejects.toThrow("Vault locked");
 }, 60_000);
 test("a removed recipient cannot publish after reading a fresh header", async () => {
   const f = await fixture();
@@ -194,7 +127,7 @@ test("a removed recipient cannot publish after reading a fresh header", async ()
 
 test("a missing unlocked vault cannot be silently recreated", async () => {
   const f = await fixture();
-  const adapter = new VaultTransport(f.rpc, { ...f, ...f.state });
+  const adapter = new VaultTransport(f.rpc, optionsOf(f));
   await expect(adapter.readSnapshot()).rejects.toThrow(
     "Your notepad is no longer available",
   );
@@ -206,16 +139,15 @@ test.each([
   "root",
   "header",
   "identity",
-  "schema",
   "chunk",
   "size",
-  "sdk",
+  "unreadable",
   "rotation",
 ])(
   "a definitive %s failure locks the real runtime and preserves encrypted pending edits",
   async (failure) => {
     const f = await fixture();
-    const options = { ...f, ...f.state };
+    const options = optionsOf(f);
     const adapter = new VaultTransport(f.rpc, options);
     await adapter.writeSnapshot([], null);
     const session = createSession({ owner: f.did, vault: f.vault, key: f.key });
@@ -229,6 +161,12 @@ test.each([
       });
       const id = await session.create("pending.md");
       await session.save(id, "durable pending source");
+      if (failure === "chunk" || failure === "size") {
+        // The runtime holds what it already verified, so only a chunk another device wrote is read again.
+        const other = new VaultTransport(f.rpc, options);
+        await other.writeSnapshot([], f.stored?.cid ?? null);
+        other.stop();
+      }
       const stored = f.stored;
       if (!stored) throw new Error("Missing stored vault");
       if (failure === "root")
@@ -238,30 +176,18 @@ test.each([
       if (failure === "header") stored.value.access.reverse();
       if (failure === "identity")
         stored.uri = "at://did:plc:other/industries.flow.note.vault/vault";
-      if (failure === "schema" || failure === "sdk") {
-        const records = f.rpc.records;
-        f.rpc.records = async (operation) => {
-          if (operation.method === "read") {
-            if (failure === "sdk")
-              throw { code: "INVALID_RESPONSE", status: 502 };
-            return { ...stored, value: { ...stored.value, root: null } };
-          }
-          return records(operation);
+      if (failure === "unreadable")
+        f.rpc.read = async () => {
+          throw new NoteError("INVALID_RESPONSE", 502);
         };
-      }
       if (failure === "chunk") {
-        const bytes = f.blobs.values().next().value;
+        const bytes = [...f.blobs.values()].at(-1);
         if (!bytes) throw new Error("Missing blob");
         bytes[123] ^= 1;
       }
       if (failure === "size") {
         const download = f.rpc.download;
-        f.rpc.download = async (cid) => {
-          const bytes = await download(cid);
-          if (!(bytes instanceof Uint8Array))
-            throw new Error("Invalid test blob");
-          return bytes.slice(1);
-        };
+        f.rpc.download = async (cid) => (await download(cid)).slice(1);
       }
       if (failure === "rotation") {
         const nextKey = await createVaultKey();
@@ -302,12 +228,11 @@ test.each(["read", "download"])(
   "a transient %s failure stays unlocked and retries",
   async (stage) => {
     const f = await fixture();
-    const adapter = new VaultTransport(f.rpc, { ...f, ...f.state });
+    const adapter = new VaultTransport(f.rpc, optionsOf(f));
     await adapter.writeSnapshot([], null);
     const session = createSession({ owner: f.did, vault: f.vault, key: f.key });
     const runtime = synchronizedRuntime(session, async () => adapter);
-    const records = f.rpc.records;
-    const download = f.rpc.download;
+    const { read, download } = f.rpc;
     try {
       await runtime.sync?.();
       const id = await session.create("offline.md");
@@ -317,8 +242,8 @@ test.each(["read", "download"])(
         statuses.push(status);
       });
       if (stage === "read")
-        f.rpc.records = async () => {
-          throw { code: "PDS_UNAVAILABLE", status: 503 };
+        f.rpc.read = async () => {
+          throw new NoteError("PDS_UNAVAILABLE", 503);
         };
       else
         f.rpc.download = async () => {
@@ -330,7 +255,7 @@ test.each(["read", "download"])(
         stage === "read" ? SYNC_BLOCKED : SYNC_PENDING,
       );
       expect(statuses).not.toContain(SYNC_LOCKED);
-      f.rpc.records = records;
+      f.rpc.read = read;
       f.rpc.download = download;
       await runtime.sync?.();
       expect(await session.database.outbox.count()).toBe(0);
@@ -354,60 +279,31 @@ test("locking during an awaited commit callback does not return transport succes
   f.key.fill(0);
 });
 
-test("relocating only the outer namespace preserves encrypted root, access and snapshot bytes", async () => {
-  const f = await fixture();
-  const options = { ...f, ...f.state };
-  const writer = new VaultTransport(f.rpc, options);
-  const entry = {
-    id: "encrypted-item",
-    recordType: "game.flow.note.item" as const,
-    revision: "revision",
-    envelope: {
-      version: 1 as const,
-      nonce: "private-nonce",
-      ciphertext: "private-ciphertext",
-    },
-    chunkHashes: [],
-    encryptedBlobs: [],
-  };
-  await writer.writeSnapshot([entry], null);
-  const current = f.stored;
-  if (!current) throw new Error("Missing fixture record");
-  const legacy = {
-    ...structuredClone(current.value),
-    $type: "game.flow.note.vault",
-  };
-  const relocated = { ...legacy, $type: "industries.flow.note.vault" as const };
-  expect(relocated.root).toEqual(legacy.root);
-  expect(relocated.access).toEqual(legacy.access);
-  expect(relocated.blobs).toEqual(legacy.blobs);
-  current.value = relocated;
-  const reader = new VaultTransport(f.rpc, options);
-  expect((await reader.readSnapshot()).entries).toEqual([entry]);
-  writer.stop();
-  reader.stop();
-  f.key.fill(0);
-});
-
 test.each([
-  ["QUOTA", 413, undefined, "quota"],
-  ["RATE_LIMITED", 429, undefined, "rate-limited"],
-  ["PDS_UNAVAILABLE", 503, undefined, "offline"],
-  ["CONNECTION_LOST", 0, undefined, "connection"],
-  ["UPLOAD_INCOMPLETE", 408, undefined, "connection"],
-  ["UPLOAD_BUSY", 429, 7, "busy"],
-  ["UPLOAD_BUSY", 429, undefined, "busy"],
+  ["PROVIDER_LIMIT", 413, { reason: "size" }, "host-size"],
+  ["PROVIDER_LIMIT", 413, { reason: "quota", detail: "Full" }, "quota"],
+  ["PROVIDER_LIMIT", 429, { reason: "rate", retryAfter: 60 }, "rate-limited"],
+  ["RATE_LIMITED", 429, {}, "rate-limited"],
+  ["SIGN_IN_REQUIRED", 401, {}, "reconnect"],
+  ["RECONNECT_REQUIRED", 403, {}, "reconnect"],
+  ["ACCOUNT_CHANGED", 409, {}, "reconnect"],
+  ["PDS_UNAVAILABLE", 503, {}, "offline"],
+  ["CONNECTION_LOST", 0, {}, "connection"],
+  ["UPLOAD_INCOMPLETE", 408, {}, "connection"],
+  ["UPLOAD_BUSY", 429, { retryAfter: 7 }, "busy"],
+  ["UPLOAD_BUSY", 429, {}, "busy"],
+  ["A_CODE_FROM_LATER", 400, {}, "offline"],
 ] as const)(
-  "an upload failing with %s (%i, Retry-After %p) is a %s sync failure",
-  async (code, status, retryAfter, reason) => {
+  "an upload failing with %s (%i, %p) is a %s sync failure",
+  async (code, status, extra, reason) => {
     const f = await fixture();
-    const adapter = new VaultTransport(f.rpc, { ...f, ...f.state });
+    const adapter = new VaultTransport(f.rpc, optionsOf(f));
     f.rpc.upload = async () => {
-      throw new NoteTransportError(code, status, retryAfter);
+      throw new NoteError(code, status, extra);
     };
     const failure = await adapter.writeSnapshot([], null).catch((e) => e);
     expect(failure).toBeInstanceOf(SyncFailure);
-    expect(failure).toMatchObject({ reason, retryAfter });
+    expect(failure).toMatchObject({ ...extra, reason });
     expect(f.puts).toBe(0);
     adapter.stop();
     f.key.fill(0);
@@ -416,13 +312,11 @@ test.each([
 
 test("a put whose answer never arrives is a connection failure, and the transport sends it once", async () => {
   const f = await fixture();
-  const adapter = new VaultTransport(f.rpc, { ...f, ...f.state });
-  const records = f.rpc.records;
-  f.rpc.records = async (operation) => {
-    const answer = await records(operation);
-    if (operation.method === "put")
-      throw new NoteTransportError("CONNECTION_LOST", 0);
-    return answer;
+  const adapter = new VaultTransport(f.rpc, optionsOf(f));
+  const { put } = f.rpc;
+  f.rpc.put = async (record, swapRecord) => {
+    await put(record, swapRecord);
+    throw new NoteError("CONNECTION_LOST", 0);
   };
   await expect(adapter.writeSnapshot([], null)).rejects.toMatchObject({
     reason: "connection",
@@ -433,12 +327,11 @@ test("a put whose answer never arrives is a connection failure, and the transpor
 });
 
 describe("through the device transport", () => {
-  const credentials: NoteDeviceCredentialStore = {
+  const credentials: DeviceCredentialStore = {
     read: async () => ({
       accessToken: "fnd_test",
       refreshToken: "fndr_test",
       deviceId: "device",
-      userId: "user",
       did: "did:plc:transport",
       accessExpiresAt: Date.now() + 3_600_000,
     }),
@@ -489,16 +382,15 @@ describe("through the device transport", () => {
       undefined,
     ],
   ] as const)(
-    "%s is a %s sync failure carrying Flow ID's wait, and transient only when no answer came or Flow ID was busy",
+    "%s is a %s sync failure carrying NOTE's wait, and transient only when no answer came or NOTE was busy",
     async (_, answer, reason, retryAfter, transient) => {
       const f = await fixture();
-      const device = createNoteDeviceTransport("https://id.test", credentials, {
-        fetch: async () => answer(),
-      });
-      const adapter = new VaultTransport(
-        { ...f.rpc, upload: (bytes) => device.upload(new Uint8Array(bytes)) },
-        { ...f, ...f.state },
+      const { upload } = deviceVaultRpc(
+        { host: "https://note.test", fetch: async () => answer() },
+        f.did,
+        credentials,
       );
+      const adapter = new VaultTransport({ ...f.rpc, upload }, optionsOf(f));
       const failure = await adapter
         .writeSnapshot([], null)
         .catch((error) => error);
@@ -513,15 +405,17 @@ describe("through the device transport", () => {
 });
 
 test.each([
-  [new NoteTransportError("CONNECTION_LOST", 0), "connection"],
-  [new NoteTransportError("UPLOAD_INCOMPLETE", 408), "connection"],
-  [new NoteTransportError("UPLOAD_BUSY", 429, 7), "busy"],
+  [new NoteError("CONNECTION_LOST", 0), "connection"],
+  [new NoteError("UPLOAD_INCOMPLETE", 408), "connection"],
+  [new NoteError("UPLOAD_BUSY", 429, { retryAfter: 7 }), "busy"],
   [new SyncFailure("busy", "Encrypted sync unavailable"), "busy"],
   [new SyncFailure("connection", "Encrypted sync unavailable"), "connection"],
-  [new NoteTransportError("RATE_LIMITED", 429, 30), undefined],
-  [{ code: "QUOTA", status: 413 }, undefined],
+  [new NoteError("PDS_UNAVAILABLE", 503), undefined],
+  [new NoteError("RATE_LIMITED", 429, { retryAfter: 30 }), undefined],
+  [new NoteError("PROVIDER_LIMIT", 413, { reason: "quota" }), undefined],
+  [new NoteError("CONFLICT", 409), undefined],
   [new SyncFailure("offline", "Encrypted sync unavailable"), undefined],
-  [new NoteTransportError("DEVICE_LINKING_DISABLED", 403), undefined],
+  [new TypeError("Failed to fetch"), undefined],
   [new Error("CONNECTION_LOST"), undefined],
   [null, undefined],
 ] as const)("transientFailure reads %p as %p", (error, transient) => {
@@ -529,31 +423,15 @@ test.each([
 });
 
 test.each([
-  [new NoteTransportError("CONNECTION_LOST", 0), "connection"],
-  [new NoteTransportError("UPLOAD_INCOMPLETE", 408), "connection"],
-  [new NoteTransportError("UPLOAD_BUSY", 429, 3), "busy"],
-  [new SyncFailure("connection", "Encrypted sync unavailable"), "connection"],
-  [new SyncFailure("busy", "Encrypted sync unavailable", 3), "busy"],
-  [new NoteTransportError("PDS_UNAVAILABLE", 503), undefined],
-  [new NoteTransportError("RATE_LIMITED", 429, 60), undefined],
-  [new NoteTransportError("CONFLICT", 409), undefined],
-  [new SyncFailure("offline", "Encrypted sync unavailable"), undefined],
-  [new TypeError("Failed to fetch"), undefined],
-  [null, undefined],
-] as const)("%p is a transient %p failure", (error, transient) => {
-  expect(transientFailure(error)).toBe(transient);
-});
-
-test.each([
-  "QUOTA",
-  "RATE_LIMITED",
-  "CONSENT_REQUIRED",
-  "NOTE_MIGRATION_REQUIRED",
+  new NoteError("PROVIDER_LIMIT", 413, { reason: "quota" }),
+  new NoteError("PROVIDER_LIMIT", 413, { reason: "size" }),
+  new NoteError("RATE_LIMITED", 429),
+  new NoteError("RECONNECT_REQUIRED", 403),
 ])(
-  "%s on canonical publication retains encrypted pending edits, bookmarks and local history",
-  async (code) => {
+  "%s on publication retains encrypted pending edits, bookmarks and local history",
+  async (refusal) => {
     const f = await fixture();
-    const adapter = new VaultTransport(f.rpc, { ...f, ...f.state });
+    const adapter = new VaultTransport(f.rpc, optionsOf(f));
     await adapter.writeSnapshot([], null);
     const session = createSession({ owner: f.did, vault: f.vault, key: f.key });
     const runtime = synchronizedRuntime(session, async () => adapter);
@@ -567,10 +445,9 @@ test.each([
       await runtime.savePreferences({ ...preferences, bookmarks: [id] });
       const pending = await session.database.outbox.count();
       const history = await session.database.history.toArray();
-      const records = f.rpc.records;
-      f.rpc.records = async (operation) => {
-        if (operation.method === "put") throw { code, status: 409 };
-        return records(operation);
+      const { put } = f.rpc;
+      f.rpc.put = async () => {
+        throw refusal;
       };
       await runtime.sync?.();
       expect(await session.open(id)).toBe("private pending content");
@@ -580,7 +457,7 @@ test.each([
       expect(
         JSON.stringify(await session.database.items.toArray()),
       ).not.toContain("private pending content");
-      f.rpc.records = records;
+      f.rpc.put = put;
       await runtime.sync?.();
       expect(await session.database.outbox.count()).toBe(0);
     } finally {
@@ -613,51 +490,11 @@ const filler = (prefix: string, revision: string, bytes: number) =>
     ),
   );
 const largeVault = (revision = "1") => filler("large", revision, 5_400_000);
-async function storedManifest(f: Awaited<ReturnType<typeof fixture>>) {
+async function storedManifest(f: Fixture) {
   const stored = f.stored;
   if (!stored) throw new Error("Missing stored vault");
   return decryptContainerRoot(f.key, { did: f.did }, stored.value.root);
 }
-async function publishV2(
-  f: Awaited<ReturnType<typeof fixture>>,
-  entries: SnapshotEntry[],
-) {
-  const { header, metadata } = f.state.access;
-  const container = await encryptContainer(
-    f.key,
-    { did: f.did, vault: f.vault, epoch: 1 },
-    encodeSnapshot(entries),
-    metadata,
-  );
-  const blobs = [];
-  for (const chunk of container.chunks)
-    blobs.push(
-      z.object({ blob: vaultBlobSchema }).parse(await f.rpc.upload(chunk)).blob,
-    );
-  await f.rpc.records({
-    method: "put",
-    collection: "industries.flow.note.vault",
-    rkey: "vault",
-    record: vaultRecordSchema.parse({
-      $type: "industries.flow.note.vault",
-      version: 2,
-      ...header,
-      root: container.root,
-      blobs,
-    }),
-    swapRecord: null,
-  });
-  return container.manifest;
-}
-const journalOptions = (
-  f: Awaited<ReturnType<typeof fixture>>,
-  own?: RecipientRef,
-) => ({
-  ...f,
-  ...f.state,
-  ownRecipient: own,
-  writeJournal: true,
-});
 function patterned(length: number) {
   const pattern = crypto.getRandomValues(new Uint8Array(65_536));
   const bytes = new Uint8Array(length);
@@ -668,8 +505,8 @@ function patterned(length: number) {
 
 test("an edit over a multi-chunk base uploads only the journal chunk and reads back exactly", async () => {
   const f = await fixture();
-  const writer = new VaultTransport(f.rpc, journalOptions(f));
-  const reader = new VaultTransport(f.rpc, journalOptions(f));
+  const writer = new VaultTransport(f.rpc, optionsOf(f));
+  const reader = new VaultTransport(f.rpc, optionsOf(f));
   try {
     const initial = [entry("a", "1"), entry("b", "1"), ...largeVault()];
     const created = await writer.writeSnapshot(initial, null);
@@ -708,12 +545,11 @@ test("an edit over a multi-chunk base uploads only the journal chunk and reads b
 
 test("a journal past its randomized threshold compacts into a fresh base", async () => {
   const f = await fixture();
-  const adapter = new VaultTransport(f.rpc, journalOptions(f));
+  const adapter = new VaultTransport(f.rpc, optionsOf(f));
   try {
     const base = largeVault();
     let { cid } = await adapter.writeSnapshot(base, null);
     const manifest = await storedManifest(f);
-    if (manifest.version !== 3) throw new Error("Expected a journaled vault");
     const { compactAt } = manifest.journal;
     expect(compactAt).toBeGreaterThanOrEqual(JOURNAL_PLAINTEXT_BYTES / 2);
     expect(compactAt).toBeLessThanOrEqual(JOURNAL_PLAINTEXT_BYTES);
@@ -733,7 +569,7 @@ test("a journal past its randomized threshold compacts into a fresh base", async
     expect(compacted.generation).not.toBe(manifest.generation);
     for (const blob of f.stored?.value.blobs ?? [])
       expect(baseBlobs).not.toContainEqual(blob);
-    const reader = new VaultTransport(f.rpc, journalOptions(f));
+    const reader = new VaultTransport(f.rpc, optionsOf(f));
     expect((await reader.readSnapshot()).entries).toEqual(above);
     reader.stop();
     await adapter.writeSnapshot([...above, entry("next", "1")], cid);
@@ -746,7 +582,7 @@ test("a journal past its randomized threshold compacts into a fresh base", async
 
 test("a vault small enough for one journal chunk keeps a single blob", async () => {
   const f = await fixture();
-  const adapter = new VaultTransport(f.rpc, journalOptions(f));
+  const adapter = new VaultTransport(f.rpc, optionsOf(f));
   try {
     let { cid } = await adapter.writeSnapshot([entry("a", "1")], null);
     for (let revision = 2; revision < 5; revision++)
@@ -764,52 +600,9 @@ test("a vault small enough for one journal chunk keeps a single blob", async () 
   }
 }, 60_000);
 
-test.each<{
-  label: string;
-  entries: SnapshotEntry[];
-  v2: number;
-  upgraded: number;
-}>([
-  { label: "one-chunk", entries: [entry("a", "1")], v2: 1, upgraded: 1 },
-  { label: "two-chunk", entries: largeVault(), v2: 2, upgraded: 4 },
-])(
-  "a $label v2 vault from the previous release opens, then upgrades on its first write",
-  async ({ entries, v2, upgraded }) => {
-    const f = await fixture();
-    const previous = await publishV2(f, entries);
-    expect(previous).toMatchObject({ version: 2, chunkCount: v2 });
-    expect(f.stored?.value.blobs).toHaveLength(v2);
-    const adapter = new VaultTransport(
-      f.rpc,
-      journalOptions(f, f.state.ownRecipient),
-    );
-    try {
-      const opened = await adapter.readSnapshot();
-      expect(opened.entries).toEqual(entries);
-      const uploads = f.uploads;
-      const next = [...entries, entry("added", "1")];
-      const { cid } = await adapter.writeSnapshot(next, opened.cid);
-      expect(f.uploads - uploads).toBe(upgraded);
-      expect(f.stored?.value.blobs).toHaveLength(upgraded);
-      expect((await storedManifest(f)).version).toBe(3);
-      const reader = new VaultTransport(
-        f.rpc,
-        journalOptions(f, f.state.ownRecipient),
-      );
-      expect((await reader.readSnapshot()).entries).toEqual(next);
-      reader.stop();
-      await adapter.writeSnapshot([...next, entry("again", "1")], cid);
-      expect(f.uploads - uploads).toBe(upgraded + 1);
-    } finally {
-      adapter.stop();
-      f.key.fill(0);
-    }
-  },
-);
-
 test("a stale journal or reordered base chunk is rejected and locks the reader", async () => {
   const f = await fixture();
-  const adapter = new VaultTransport(f.rpc, journalOptions(f));
+  const adapter = new VaultTransport(f.rpc, optionsOf(f));
   try {
     const { cid } = await adapter.writeSnapshot(largeVault(), null);
     const first = structuredClone(f.stored);
@@ -825,19 +618,16 @@ test("a stale journal or reordered base chunk is rejected and locks the reader",
       ...reordered.value.blobs.slice(2),
     ];
     for (const tampered of [stale, reordered]) {
-      const records = f.rpc.records;
-      f.rpc.records = async (operation) =>
-        operation.method === "read"
-          ? structuredClone(tampered)
-          : records(operation);
-      const reader = new VaultTransport(f.rpc, journalOptions(f));
+      const { read } = f.rpc;
+      f.rpc.read = async () => structuredClone(tampered);
+      const reader = new VaultTransport(f.rpc, optionsOf(f));
       await expect(reader.readSnapshot()).rejects.toThrow(
         "Couldn’t verify your notepad",
       );
       await expect(reader.writeSnapshot([], second.cid)).rejects.toThrow(
         "Vault locked",
       );
-      f.rpc.records = records;
+      f.rpc.read = read;
     }
   } finally {
     adapter.stop();
@@ -852,17 +642,11 @@ test("two devices converge through journal writes and a CAS conflict keeps both 
   Object.defineProperty(two, "database", {
     value: new VaultDatabase(f.did, `${f.vault}-two`),
   });
-  const setup = new VaultTransport(f.rpc, journalOptions(f));
+  const setup = new VaultTransport(f.rpc, optionsOf(f));
   await setup.writeSnapshot([], null);
   setup.stop();
-  const a = new VaultSyncEngine(
-    one,
-    new VaultTransport(f.rpc, journalOptions(f, f.state.ownRecipient)),
-  );
-  const b = new VaultSyncEngine(
-    two,
-    new VaultTransport(f.rpc, journalOptions(f, f.state.ownRecipient)),
-  );
+  const a = new VaultSyncEngine(one, new VaultTransport(f.rpc, optionsOf(f)));
+  const b = new VaultSyncEngine(two, new VaultTransport(f.rpc, optionsOf(f)));
   try {
     const large = patterned(5 * 1024 * 1024);
     await one.import([{ path: "large.bin", bytes: large }]);
@@ -901,9 +685,9 @@ test("two devices converge through journal writes and a CAS conflict keeps both 
   }
 }, 60_000);
 
-test("the default writer publishes a journaled root", async () => {
+test("one edit over a large vault uploads one chunk", async () => {
   const f = await fixture();
-  const adapter = new VaultTransport(f.rpc, { ...f, ...f.state });
+  const adapter = new VaultTransport(f.rpc, optionsOf(f));
   try {
     const { cid } = await adapter.writeSnapshot(largeVault(), null);
     expect(await storedManifest(f)).toMatchObject({
@@ -919,51 +703,15 @@ test("the default writer publishes a journaled root", async () => {
   }
 }, 60_000);
 
-test("a rollback's v2 writer keeps publishing v2 while it reads journaled vaults", async () => {
-  const f = await fixture();
-  const journal = new VaultTransport(f.rpc, journalOptions(f));
-  const legacy = new VaultTransport(f.rpc, {
-    ...f,
-    ...f.state,
-    writeJournal: false,
-  });
-  try {
-    await journal.writeSnapshot(largeVault(), null);
-    expect(await storedManifest(f)).toMatchObject({
-      version: 3,
-      chunkCount: 3,
-    });
-    const journaled = f.stored?.value.blobs ?? [];
-    const opened = await legacy.readSnapshot();
-    expect(opened.entries).toEqual(largeVault());
-    const uploads = f.uploads;
-    const next = [...largeVault(), entry("a", "1")];
-    await legacy.writeSnapshot(next, opened.cid);
-    expect(await storedManifest(f)).toMatchObject({
-      version: 2,
-      chunkCount: 2,
-    });
-    expect(f.uploads - uploads).toBe(2);
-    expect(f.stored?.value.blobs).toHaveLength(2);
-    for (const blob of journaled)
-      expect(f.stored?.value.blobs).not.toContainEqual(blob);
-    expect((await journal.readSnapshot()).entries).toEqual(next);
-  } finally {
-    journal.stop();
-    legacy.stop();
-    f.key.fill(0);
-  }
-}, 60_000);
-
 test("permanently deleting a large attachment drops its ciphertext from the live record", async () => {
   const f = await fixture();
-  const setup = new VaultTransport(f.rpc, journalOptions(f));
+  const setup = new VaultTransport(f.rpc, optionsOf(f));
   await setup.writeSnapshot([], null);
   setup.stop();
   const session = createSession({ owner: f.did, vault: f.vault, key: f.key });
   const engine = new VaultSyncEngine(
     session,
-    new VaultTransport(f.rpc, journalOptions(f, f.state.ownRecipient)),
+    new VaultTransport(f.rpc, optionsOf(f)),
   );
   try {
     await session.import([
@@ -985,7 +733,7 @@ test("permanently deleting a large attachment drops its ciphertext from the live
       version: 3,
       chunkCount: 0,
     });
-    const reader = new VaultTransport(f.rpc, journalOptions(f));
+    const reader = new VaultTransport(f.rpc, optionsOf(f));
     const removed = (await reader.readSnapshot()).entries.find(
       (value) => value.id === attachment.id,
     );
@@ -1000,9 +748,9 @@ test("permanently deleting a large attachment drops its ciphertext from the live
 }, 60_000);
 
 /** The snapshot the live record's base still publishes to anyone holding the vault key. */
-async function liveBase(f: Awaited<ReturnType<typeof fixture>>) {
+async function liveBase(f: Fixture) {
   const manifest = await storedManifest(f);
-  if (manifest.version !== 3 || !manifest.chunkCount) return [];
+  if (!manifest.chunkCount) return [];
   const chunks = (f.stored?.value.blobs ?? [])
     .slice(0, manifest.chunkCount)
     .map((blob) => f.blobs.get(blob.ref.$link) ?? new Uint8Array());
@@ -1013,13 +761,13 @@ async function liveBase(f: Awaited<ReturnType<typeof fixture>>) {
 
 test("deleting anything that holds blobs drops its ciphertext at that write, and a short note waits for a compaction", async () => {
   const f = await fixture();
-  const setup = new VaultTransport(f.rpc, journalOptions(f));
+  const setup = new VaultTransport(f.rpc, optionsOf(f));
   await setup.writeSnapshot([], null);
   setup.stop();
   const session = createSession({ owner: f.did, vault: f.vault, key: f.key });
   const engine = new VaultSyncEngine(
     session,
-    new VaultTransport(f.rpc, journalOptions(f, f.state.ownRecipient)),
+    new VaultTransport(f.rpc, optionsOf(f)),
   );
   const links = () =>
     (f.stored?.value.blobs ?? []).slice(0, -1).map((blob) => blob.ref.$link);
@@ -1079,13 +827,13 @@ test("deleting anything that holds blobs drops its ciphertext at that write, and
 
 test("trashing an attachment keeps it, so it stays a journal write", async () => {
   const f = await fixture();
-  const setup = new VaultTransport(f.rpc, journalOptions(f));
+  const setup = new VaultTransport(f.rpc, optionsOf(f));
   await setup.writeSnapshot([], null);
   setup.stop();
   const session = createSession({ owner: f.did, vault: f.vault, key: f.key });
   const engine = new VaultSyncEngine(
     session,
-    new VaultTransport(f.rpc, journalOptions(f, f.state.ownRecipient)),
+    new VaultTransport(f.rpc, optionsOf(f)),
   );
   try {
     await session.import([
@@ -1115,7 +863,7 @@ test("trashing an attachment keeps it, so it stays a journal write", async () =>
 
 test("re-deleting what a base already tombstoned stays a journal write", async () => {
   const f = await fixture();
-  const adapter = new VaultTransport(f.rpc, journalOptions(f));
+  const adapter = new VaultTransport(f.rpc, optionsOf(f));
   try {
     const tombstone = (revision: string): SnapshotEntry => ({
       ...entry("gone", revision),
@@ -1139,13 +887,13 @@ test("re-deleting what a base already tombstoned stays a journal write", async (
 
 test("editing a long note over a quarter of the base uploads one journal chunk", async () => {
   const f = await fixture();
-  const setup = new VaultTransport(f.rpc, journalOptions(f));
+  const setup = new VaultTransport(f.rpc, optionsOf(f));
   await setup.writeSnapshot([], null);
   setup.stop();
   const session = createSession({ owner: f.did, vault: f.vault, key: f.key });
   const engine = new VaultSyncEngine(
     session,
-    new VaultTransport(f.rpc, journalOptions(f, f.state.ownRecipient)),
+    new VaultTransport(f.rpc, optionsOf(f)),
   );
   try {
     await session.import([{ path: "kept.bin", bytes: patterned(2_500_000) }]);
@@ -1153,7 +901,6 @@ test("editing a long note over a quarter of the base uploads one journal chunk",
     await session.save(long, "a".repeat(950_000));
     expect((await engine.sync()).blocked).toBeUndefined();
     const manifest = await storedManifest(f);
-    if (manifest.version !== 3) throw new Error("Expected a journaled vault");
     const row = await session.database.items.get(long);
     const bytes = encodeSnapshot([
       {
@@ -1187,7 +934,7 @@ test("editing a long note over a quarter of the base uploads one journal chunk",
     });
     const follower = new VaultSyncEngine(
       reader,
-      new VaultTransport(f.rpc, journalOptions(f, f.state.ownRecipient)),
+      new VaultTransport(f.rpc, optionsOf(f)),
     );
     expect((await follower.sync()).blocked).toBeUndefined();
     expect(await reader.open(long)).toBe("d".repeat(950_000));
@@ -1202,7 +949,7 @@ test("editing a long note over a quarter of the base uploads one journal chunk",
 
 test("superseding over a quarter of the base compacts even while the journal stays small", async () => {
   const f = await fixture();
-  const adapter = new VaultTransport(f.rpc, journalOptions(f));
+  const adapter = new VaultTransport(f.rpc, optionsOf(f));
   try {
     const base = filler("large", "1", 8_000_000);
     const superseding = (count: number) =>
@@ -1228,7 +975,7 @@ test("superseding over a quarter of the base compacts even while the journal sta
 
 test("a write that fits a smaller blob count compacts into it", async () => {
   const f = await fixture();
-  const adapter = new VaultTransport(f.rpc, journalOptions(f));
+  const adapter = new VaultTransport(f.rpc, optionsOf(f));
   try {
     const base = filler("large", "1", 12_800_000);
     const { cid } = await adapter.writeSnapshot(base, null);
@@ -1297,43 +1044,12 @@ test("compaction triggers, and journaling on past the decode limit while the cha
   ).toBe(false);
 }, 60_000);
 
-test("a compaction that can't fit beside its old base under the managed quota waits while the change fits", () => {
-  const atChunks = (chunkCount: number) => ({
-    base: {
-      generation: "generation",
-      byteLength: chunkCount * 4_000_000,
-      chunkCount,
-      chunkHashes: [],
-    },
-    compactAt: 3_000_000,
-  });
-  const deleting = (snapshotBytes: number) => ({
-    superseded: 10_000_000,
-    erasesBlobs: true,
-    snapshotBytes,
-  });
-  const staying = 62 * 4_100_000;
-  expect(staysJournal(atChunks(63), 1_000, deleting(staying))).toBe(true);
-  expect(staysJournal(atChunks(63), 4_000_000, deleting(staying))).toBe(true);
-  expect(
-    staysJournal(atChunks(63), JOURNAL_PLAINTEXT_BYTES + 1, deleting(staying)),
-  ).toBe(false);
-  expect(staysJournal(atChunks(63), 1_000, deleting(30 * 4_100_000))).toBe(
-    false,
-  );
-  expect(staysJournal(atChunks(31), 1_000, deleting(30 * 4_100_000))).toBe(
-    false,
-  );
-  expect(staysJournal(atChunks(127), 1_000, deleting(1_000))).toBe(false);
-  expect(staysJournal(atChunks(127), 1_000, deleting(4_000_000))).toBe(false);
-});
-
 test("an access change over a vault past the decode limit stays a journal write", async () => {
   const f = await fixture();
-  const seeded = new VaultTransport(f.rpc, journalOptions(f));
+  const seeded = new VaultTransport(f.rpc, optionsOf(f));
   await seeded.writeSnapshot(largeVault(), null);
   seeded.stop();
-  const reader = new VaultTransport(f.rpc, journalOptions(f));
+  const reader = new VaultTransport(f.rpc, optionsOf(f));
   const { cid, entries } = await reader.readSnapshot();
   const over = reader.verifiedBase();
   reader.stop();
@@ -1342,7 +1058,7 @@ test("an access change over a vault past the decode limit stays a journal write"
   const stamp = first && over.base.stamps.get(first.id);
   if (!first || !stamp) throw new Error("Missing stamp");
   const writer = new VaultTransport(f.rpc, {
-    ...journalOptions(f),
+    ...optionsOf(f),
     over: {
       cid,
       base: {
@@ -1364,14 +1080,14 @@ test("an access change over a vault past the decode limit stays a journal write"
 
 test("a writer handed a base for another record doesn't reuse it", async () => {
   const f = await fixture();
-  const seeded = new VaultTransport(f.rpc, journalOptions(f));
+  const seeded = new VaultTransport(f.rpc, optionsOf(f));
   await seeded.writeSnapshot(largeVault(), null);
   seeded.stop();
-  const reader = new VaultTransport(f.rpc, journalOptions(f));
+  const reader = new VaultTransport(f.rpc, optionsOf(f));
   const { cid, entries } = await reader.readSnapshot();
   const over = reader.verifiedBase();
   reader.stop();
-  const writer = new VaultTransport(f.rpc, { ...journalOptions(f), over });
+  const writer = new VaultTransport(f.rpc, { ...optionsOf(f), over });
   await expect(writer.writeSnapshot(entries, "other")).rejects.toMatchObject({
     reason: "conflict",
   });
@@ -1380,30 +1096,25 @@ test("a writer handed a base for another record doesn't reuse it", async () => {
   f.key.fill(0);
 }, 60_000);
 
-test("both writers refuse a snapshot no reader can decode before uploading anything", async () => {
+test("a writer refuses a snapshot no reader can decode before uploading anything", async () => {
   const f = await fixture();
   const ciphertext = "x".repeat(900_000);
   const oversized = Array.from({ length: 570 }, (_, index) => ({
     ...entry(`oversized-${index}`, "1"),
     envelope: { version: 1 as const, nonce: "nonce", ciphertext },
   }));
-  for (const writeJournal of [false, true]) {
-    const adapter = new VaultTransport(f.rpc, {
-      ...journalOptions(f),
-      writeJournal,
-    });
-    await expect(adapter.writeSnapshot(oversized, null)).rejects.toMatchObject({
-      reason: "too-large",
-    });
-    adapter.stop();
-  }
+  const adapter = new VaultTransport(f.rpc, optionsOf(f));
+  await expect(adapter.writeSnapshot(oversized, null)).rejects.toMatchObject({
+    reason: "too-large",
+  });
+  adapter.stop();
   expect(f.uploads).toBe(0);
   expect(f.puts).toBe(0);
   f.key.fill(0);
 }, 120_000);
 test("content writes reuse the access slots byte for byte and an access change re-randomizes them", async () => {
   const f = await fixture();
-  const adapter = new VaultTransport(f.rpc, { ...f, ...f.state });
+  const adapter = new VaultTransport(f.rpc, optionsOf(f));
   const first = await adapter.writeSnapshot([], null);
   const before = structuredClone(f.stored?.value);
   const second = await adapter.writeSnapshot([], first.cid);
@@ -1551,66 +1262,6 @@ test("a pin that fails to persist is not adopted and is offered again on the nex
   f.key.fill(0);
 });
 
-/** A PDS whose `device` writer is held to Flow ID's device-token rule: CAS first, then byte-identical slots. */
-function deviceRulePds(did: string) {
-  let stored: { cid: string; uri: string; value: VaultRecord } | null = null;
-  const blobs = new Map<string, Uint8Array>();
-  let commits = 0;
-  const violations: (string | null)[] = [];
-  const uri = `at://${did}/industries.flow.note.vault/vault`;
-  const writer = (device: boolean): VaultTransportRpc => ({
-    async records(operation) {
-      if (operation.method === "read") {
-        if (!stored) throw { code: "NOTE_NOT_FOUND", status: 404 };
-        return structuredClone(stored);
-      }
-      if ((stored?.cid ?? null) !== operation.swapRecord)
-        throw { code: "CONFLICT", status: 409 };
-      if (
-        device &&
-        (!stored ||
-          stored.value.accessSalt !== operation.record.accessSalt ||
-          JSON.stringify(stored.value.access) !==
-            JSON.stringify(operation.record.access))
-      ) {
-        violations.push(operation.swapRecord);
-        throw { code: "ACCESS_CHANGE_FORBIDDEN", status: 403 };
-      }
-      stored = {
-        cid: `cid-${++commits}`,
-        uri,
-        value: structuredClone(operation.record),
-      };
-      return { cid: stored.cid, uri };
-    },
-    async upload(bytes) {
-      const cid = crypto.randomUUID();
-      blobs.set(cid, bytes.slice());
-      return {
-        blob: {
-          $type: "blob",
-          ref: { $link: cid },
-          mimeType: "application/octet-stream",
-          size: bytes.length,
-        },
-      };
-    },
-    async download(cid) {
-      const bytes = blobs.get(cid);
-      if (!bytes) throw new Error("Missing blob");
-      return bytes.slice();
-    },
-  });
-  return {
-    browser: writer(false),
-    device: writer(true),
-    get stored() {
-      return stored;
-    },
-    violations,
-  };
-}
-
 test("journal writes by a device token keep the slots byte-identical across journal edits, an admin access change, a stale write and a compaction", async () => {
   const key = await createVaultKey();
   const did = "did:plc:devicerule";
@@ -1635,19 +1286,17 @@ test("journal writes by a device token keep the slots byte-identical across jour
     "change",
     2,
   );
-  const pds = deviceRulePds(did);
-  const adminWriter = new VaultTransport(pds.browser, {
+  const pds = memoryPds(did);
+  const adminWriter = new VaultTransport(pds.rpc, {
     key,
     did,
     ...enrolled,
-    writeJournal: true,
   });
   const device = new VaultTransport(pds.device, {
     key,
     did,
     ...enrolled,
     ownRecipient: { id: linked.id, boxPublicKey: linked.boxPublicKey },
-    writeJournal: true,
   });
   try {
     let entries = [entry("a", "1"), ...largeVault()];
@@ -1671,15 +1320,14 @@ test("journal writes by a device token keep the slots byte-identical across jour
     );
     expect(journaled?.blobs.at(-1)).not.toEqual(base.blobs.at(-1));
     const stale = pds.stored?.cid ?? null;
-    const reader = new VaultTransport(pds.browser, {
+    const reader = new VaultTransport(pds.rpc, {
       key,
       did,
       ...enrolled,
-      writeJournal: true,
     });
     const current = await reader.readSnapshot();
     reader.stop();
-    const changer = new VaultTransport(pds.browser, {
+    const changer = new VaultTransport(pds.rpc, {
       key,
       did,
       ...(await signedVault(
@@ -1690,7 +1338,6 @@ test("journal writes by a device token keep the slots byte-identical across jour
         "change",
         3,
       )),
-      writeJournal: true,
     });
     await changer.writeSnapshot(current.entries, current.cid);
     changer.stop();
@@ -1722,40 +1369,135 @@ test("journal writes by a device token keep the slots byte-identical across jour
   }
 }, 120_000);
 
-test("entry signatures round-trip in both formats, and a signature added to a held revision reaches the journal", async () => {
-  for (const writeJournal of [false, true]) {
-    const f = await fixture();
-    const writer = new VaultTransport(f.rpc, {
-      ...journalOptions(f),
-      writeJournal,
-    });
-    const reader = new VaultTransport(f.rpc, journalOptions(f));
-    try {
-      const bare = entry("signed", "1");
-      const author = await signEntry(
-        bare,
-        { did: f.did, vault: f.vault },
-        {
-          recipientId: f.admin.recipient.id,
-          signPublicKey: f.admin.recipient.signPublicKey ?? "",
-          privateKey: f.admin.privateKey,
-        },
-      );
-      const created = await writer.writeSnapshot([bare, ...largeVault()], null);
-      const before = await reader.readSnapshot();
-      expect(before.entries[0]).not.toHaveProperty("author");
-      const endorsed = [{ ...bare, author }, ...largeVault()];
-      await reader.writeSnapshot(endorsed, created.cid);
-      if (writeJournal)
-        expect(await storedManifest(f)).toMatchObject({
-          version: 3,
-          journal: { entries: 1 },
-        });
-      expect((await writer.readSnapshot()).entries[0]?.author).toEqual(author);
-    } finally {
-      writer.stop();
-      reader.stop();
-      f.key.fill(0);
-    }
+test("entry signatures round-trip, and a signature added to a held revision reaches the journal", async () => {
+  const f = await fixture();
+  const writer = new VaultTransport(f.rpc, optionsOf(f));
+  const reader = new VaultTransport(f.rpc, optionsOf(f));
+  try {
+    const bare = entry("signed", "1");
+    const author = await signEntry(
+      bare,
+      { did: f.did, vault: f.vault },
+      {
+        recipientId: f.admin.recipient.id,
+        signPublicKey: f.admin.recipient.signPublicKey,
+        privateKey: f.admin.privateKey,
+      },
+    );
+    const created = await writer.writeSnapshot([bare, ...largeVault()], null);
+    const before = await reader.readSnapshot();
+    expect(before.entries[0]).not.toHaveProperty("author");
+    const endorsed = [{ ...bare, author }, ...largeVault()];
+    await reader.writeSnapshot(endorsed, created.cid);
+    expect(await storedManifest(f)).toMatchObject({ journal: { entries: 1 } });
+    expect((await writer.readSnapshot()).entries[0]?.author).toEqual(author);
+  } finally {
+    writer.stop();
+    reader.stop();
+    f.key.fill(0);
   }
-}, 120_000);
+}, 60_000);
+
+/** Refuses the uploads `refused` picks, by order, as a host that took the chunk for another file type; returns everything sent. */
+function retyping(f: Fixture, refused: (index: number) => boolean) {
+  const { upload } = f.rpc;
+  const sent: Uint8Array[] = [];
+  f.rpc.upload = async (bytes) => {
+    sent.push(bytes.slice());
+    if (refused(sent.length - 1)) throw new NoteError("BLOB_RETYPED", 422);
+    return upload(bytes);
+  };
+  return sent;
+}
+const nonceOf = (chunk: Uint8Array) => chunk.subarray(0, 12).toHex();
+
+test("a chunk the host takes for another file type is sealed again under a fresh nonce, in the base and the journal alike", async () => {
+  const f = await fixture();
+  const writer = new VaultTransport(f.rpc, optionsOf(f));
+  const reader = new VaultTransport(f.rpc, optionsOf(f));
+  try {
+    const sent = retyping(f, (index) => [1, 4].includes(index));
+    const entries = largeVault();
+    const { cid } = await writer.writeSnapshot(entries, null);
+    expect(sent).toHaveLength(6);
+    expect(f.uploads).toBe(4);
+    expect(new Set(sent.map(nonceOf)).size).toBe(6);
+    for (const [refused, again] of [
+      [1, 2],
+      [4, 5],
+    ] as const) {
+      const [first, second] = [sent[refused], sent[again]];
+      if (!first || !second) throw new Error("Missing chunk");
+      // Under one key a repeated nonce would leak both plaintexts' difference.
+      let same = 0;
+      for (let index = 12; index < 4_108; index++)
+        if (first[index] === second[index]) same++;
+      expect(same).toBeLessThan(100);
+    }
+    const opened = await reader.readSnapshot();
+    expect(opened).toMatchObject({ cid, entries });
+  } finally {
+    writer.stop();
+    reader.stop();
+    f.key.fill(0);
+  }
+}, 60_000);
+
+test("a host that keeps taking chunks for another file type stops the write after five seals, with nothing published", async () => {
+  const f = await fixture();
+  const writer = new VaultTransport(f.rpc, optionsOf(f));
+  const sent = retyping(f, () => true);
+  await expect(writer.writeSnapshot([], null)).rejects.toMatchObject({
+    reason: "offline",
+  });
+  expect(new Set(sent.map(nonceOf)).size).toBe(5);
+  expect(f.puts).toBe(0);
+  writer.stop();
+  f.key.fill(0);
+}, 60_000);
+
+test("any other refusal is never retried by sealing again", async () => {
+  const f = await fixture();
+  const writer = new VaultTransport(f.rpc, optionsOf(f));
+  let attempts = 0;
+  f.rpc.upload = async () => {
+    attempts++;
+    throw new NoteError("PROVIDER_LIMIT", 413, { reason: "size" });
+  };
+  await expect(writer.writeSnapshot([], null)).rejects.toMatchObject({
+    reason: "host-size",
+  });
+  expect(attempts).toBe(1);
+  writer.stop();
+  f.key.fill(0);
+});
+
+test("a read downloads only the chunks no earlier read holds", async () => {
+  const f = await fixture();
+  const writer = new VaultTransport(f.rpc, optionsOf(f));
+  const reader = new VaultTransport(f.rpc, optionsOf(f));
+  const cost = async (read: () => Promise<{ entries: SnapshotEntry[] }>) => {
+    const before = f.downloads;
+    const { entries } = await read();
+    return { entries, downloads: f.downloads - before };
+  };
+  try {
+    const entries = largeVault();
+    const { cid } = await writer.writeSnapshot(entries, null);
+    const read = () => cost(() => reader.readSnapshot());
+    expect(await read()).toEqual({ entries, downloads: 4 });
+    expect(await read()).toEqual({ entries, downloads: 0 });
+    const edited = [...entries, entry("a", "1")];
+    await writer.writeSnapshot(edited, cid);
+    expect(await read()).toEqual({ entries: edited, downloads: 1 });
+    // What this device wrote is held too.
+    expect(await cost(() => writer.readSnapshot())).toEqual({
+      entries: edited,
+      downloads: 0,
+    });
+  } finally {
+    writer.stop();
+    reader.stop();
+    f.key.fill(0);
+  }
+}, 60_000);

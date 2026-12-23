@@ -3,7 +3,7 @@ import Dexie from "dexie";
 import { IDBKeyRange, indexedDB } from "fake-indexeddb";
 import { noteEntry } from "../../tests/entry-fixture.ts";
 import { planPreviewAssets } from "../../tests/preview-planner.ts";
-import { legacyHeader, signedVault } from "../../tests/unlock-fixture.ts";
+import { signedVault } from "../../tests/unlock-fixture.ts";
 import { SYNC_LOCKED } from "../app/runtime.ts";
 import { synchronizedRuntime } from "../app/synchronized-runtime.ts";
 import {
@@ -658,84 +658,6 @@ test("an imported module attachment carries its own signature", async () => {
   ).toEqual([{ canonicalPath: "view.ts", runs: true }]);
 });
 
-test("a session over an unsigned root signs nothing and runs nothing, however it syncs", async () => {
-  const w = await world();
-  const legacy = await legacyHeader(
-    key,
-    {
-      vault: w.vault,
-      epoch: 1,
-      recipients: [
-        await createAccessRecipient(new Uint8Array(32).fill(1), "admin", owner),
-      ],
-    },
-    owner,
-  );
-  const { metadata } = await readVerifiedVaultRoot(key, owner, legacy);
-  const pds = remote(
-    [await w.entryBy(w.agent, { id: "agent", name: "Agent.mdx" }, "# A")],
-    metadata,
-  );
-  const session = w.open(w.admin, metadata);
-  await pds.sync(session);
-  const id = await session.create("Mine.mdx");
-  await session.saveNote(id, "Mine.mdx", "# Mine");
-  await pds.sync(session);
-  expect(pds.entries.find((entry) => entry.id === id)).not.toHaveProperty(
-    "author",
-  );
-  expect((await originOf(session, "Mine.mdx")).origin).toEqual({
-    runs: false,
-    author: "Not signed",
-  });
-  expect((await originOf(session, "Agent.mdx")).origin).toEqual({
-    runs: false,
-    author: "Signature not recognized",
-  });
-});
-
-test("an unsigned vault repairs a moved note's links in MDX and reports no trust loss, whoever signs", async () => {
-  for (const pick of ["admin", "device", "none"] as const) {
-    const w = await world();
-    const legacy = await legacyHeader(
-      key,
-      {
-        vault: w.vault,
-        epoch: 1,
-        recipients: [
-          await createAccessRecipient(
-            new Uint8Array(32).fill(1),
-            "admin",
-            owner,
-          ),
-        ],
-      },
-      owner,
-    );
-    const { metadata } = await readVerifiedVaultRoot(key, owner, legacy);
-    const signer = pick === "none" ? undefined : w[pick];
-    const session = w.open(signer, metadata, "every-admin");
-    const losses: TrustLoss[] = [];
-    session.subscribeTrustLoss((loss) => losses.push(loss));
-    const target = await session.create("Target.md");
-    const page = await session.create("Page.mdx");
-    await session.saveNote(page, "Page.mdx", "[t](Target.md)");
-    await session.rename(target, "Sub/Target.md");
-    expect(losses).toEqual([]);
-    expect(await session.open(page)).toContain("Sub/Target.md");
-    const asked: (readonly string[])[] = [];
-    await session.import(
-      [{ path: "Imported.mdx", bytes: new TextEncoder().encode("# I") }],
-      async (code) => {
-        asked.push(code);
-        return true;
-      },
-    );
-    // Nothing is signed in an unsigned vault, so there is nothing to ask.
-    expect(asked).toEqual([]);
-  }
-});
-
 test("a device signs only what it typed: not a move whose link repair rewrote the note, an unchanged save, or a stale view it didn't edit", async () => {
   const w = await world();
   const pds = remote(
@@ -913,33 +835,6 @@ test("a device's save over a view it can't place is kept beside another writer's
   await session.saveNote(own, "Own.mdx", "# Own", undefined, unplaced);
   expect(await signer(own)).toBeNull();
   expect(losses).toHaveLength(3);
-});
-
-test("a vault that gains signed access mid-session starts signing", async () => {
-  const w = await world();
-  const legacy = await legacyHeader(
-    key,
-    {
-      vault: w.vault,
-      epoch: 1,
-      recipients: [
-        await createAccessRecipient(new Uint8Array(32).fill(1), "admin", owner),
-      ],
-    },
-    owner,
-  );
-  const { metadata } = await readVerifiedVaultRoot(key, owner, legacy);
-  const pds = remote([], metadata);
-  const session = w.open(w.admin, metadata);
-  await pds.sync(session);
-  pds.replace([], w.access);
-  await pds.sync(session);
-  const id = await session.create("Signed.mdx");
-  await session.saveNote(id, "Signed.mdx", "# Now signed");
-  expect((await session.database.items.get(id))?.author?.recipientId).toBe(
-    w.admin.recipientId,
-  );
-  expect((await originOf(session, "Signed.mdx")).origin?.runs).toBe(true);
 });
 
 test("locking wipes the session's copy of the signing key", async () => {

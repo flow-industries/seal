@@ -209,11 +209,7 @@ describe("journaled container", () => {
     ).toEqual(bytes("journal payload"));
   });
   test("an empty base leaves the journal as the only chunk", async () => {
-    const { base, chunks } = await sealedBase(
-      key,
-      context,
-      new Uint8Array(),
-    );
+    const { base, chunks } = await sealedBase(key, context, new Uint8Array());
     expect(base).toMatchObject({ byteLength: 0, chunkCount: 0 });
     expect(chunks).toEqual([]);
     const sealed = await encryptContainerJournal(
@@ -311,11 +307,7 @@ describe("journaled container", () => {
     ).rejects.toThrow();
   });
   test("journaled manifests reject inconsistent shapes", async () => {
-    const { base, chunks } = await sealedBase(
-      key,
-      context,
-      bytes("base"),
-    );
+    const { base, chunks } = await sealedBase(key, context, bytes("base"));
     const { manifest } = await encryptContainerJournal(
       key,
       context,

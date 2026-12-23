@@ -32,8 +32,9 @@ import {
 export const SYNC_INTERVAL_MS = 30_000;
 /**
  * The least time between two saves while the person writes: the account's host
- * counts uploads per day, across every app that uses it. Hiding the page,
- * locking and `sync()` save at once.
+ * counts uploads per day, across every app that uses it. Hiding the page and
+ * `sync()` save at once; `lock()` saves nothing, so an app that locks by
+ * choice calls `sync()` first.
  */
 export const SAVE_INTERVAL_MS = 90_000;
 /** The wait after each consecutive refusal; the last one repeats. */
@@ -72,8 +73,8 @@ function syncStatus(blocked: SyncResult["blocked"], pending: number) {
  * for `SYNC_BACKOFF_MS`; `sync()` and a local edit after the wait end it early,
  * and a delete ends a size refusal's wait at once. Each busy answer gets one
  * retry after `busyRetryMs`, and automatic syncs wait for it, so a server that
- * stays busy is retried at that pace; a failed connection retries on the
- * normal cadence.
+ * stays busy is retried at that pace; any other failure retries when the next
+ * save is due.
  */
 export function synchronizedRuntime(
   session: VaultSession,
@@ -100,7 +101,9 @@ export function synchronizedRuntime(
   let running: Promise<SyncReport> | null = null;
   let followUp: Promise<SyncReport> | null = null;
   let lastStatus: SyncStatus | undefined;
-  let savedAt = Number.NEGATIVE_INFINITY;
+  let saveDueAt = 0;
+  /** What stopped the last save, so the syncs that only read until the next one don't hide it. */
+  let saveBlocked: SyncResult["blocked"];
   let refusalDetail: string | undefined;
   let busyRetry: ReturnType<typeof setTimeout> | undefined;
   let backoff: {
@@ -132,9 +135,12 @@ export function synchronizedRuntime(
       engine = new VaultSyncEngine(session, transport);
     }
     const result = await engine.sync(save);
-    if (result.uploaded) savedAt = Date.now();
+    if (result.blocked === "offline" && result.retryAfter)
+      saveDueAt = Date.now() + result.retryAfter * 1000;
+    else if (result.uploaded) saveDueAt = Date.now() + SAVE_INTERVAL_MS;
     const report = reportOf(result.read);
     if (stopped) return report;
+    if (save) saveBlocked = result.blocked;
     if (result.blocked === "busy") {
       busyRetry = setTimeout(() => {
         busyRetry = undefined;
@@ -158,12 +164,18 @@ export function synchronizedRuntime(
         refusal,
         status: syncBackoffStatus(refusal, until),
       };
+      saveDueAt = until;
       publish(backoff.status);
       return report;
     }
     if (!result.blocked && save) backoff = null;
     const pending = await session.database.outbox.count();
-    publish(syncStatus(result.blocked, pending));
+    publish(
+      syncStatus(
+        result.blocked ?? (pending ? saveBlocked : undefined),
+        pending,
+      ),
+    );
     return report;
   }
   function synchronize(save = true): Promise<SyncReport> {
@@ -195,7 +207,7 @@ export function synchronizedRuntime(
     if (busyRetry !== undefined) return;
     if (backoff && Date.now() < backoff.until) publish(backoff.status);
     else if (leaving && running) void saveAfterRunning();
-    else void synchronize(leaving || Date.now() - savedAt >= SAVE_INTERVAL_MS);
+    else void synchronize(leaving || Date.now() >= saveDueAt);
   }
   const unsubscribe = session.database.subscribe("outbox", () => {
     void (running ?? Promise.resolve())

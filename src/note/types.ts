@@ -46,7 +46,6 @@ export type NoteErrorCode =
   | "DEVICE_CODE_INVALID"
   | "DEVICE_NOT_FOUND"
   | "RECIPIENT_MISMATCH"
-  | "RECIPIENT_EXISTS"
   | "DEVICE_LIMIT";
 /**
  * A refused or failed request, to NOTE's server or the person's own.

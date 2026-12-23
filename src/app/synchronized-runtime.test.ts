@@ -12,13 +12,13 @@ import { createSession } from "../vault/session.ts";
 import {
   type NoteRuntime,
   parseSyncBackoff,
-  SYNC_AUTHORIZATION_REQUIRED,
   SYNC_BLOCKED,
   SYNC_BUSY,
   SYNC_CONNECTION_FAILED,
   SYNC_PENDING,
   SYNC_QUOTA_REACHED,
   SYNC_RATE_LIMITED,
+  SYNC_RECONNECT_REQUIRED,
   SYNC_TOO_LARGE,
   SYNCED,
   type SyncStatus,
@@ -26,6 +26,7 @@ import {
 } from "./runtime.ts";
 import {
   busyRetryMs,
+  SAVE_INTERVAL_MS,
   SYNC_BACKOFF_MS,
   SYNC_INTERVAL_MS,
   synchronizedRuntime,
@@ -422,7 +423,7 @@ test("v2 snapshots retain composition, recoverable source and private writing pr
 });
 
 for (const [reason, blocked] of [
-  ["consent", SYNC_AUTHORIZATION_REQUIRED],
+  ["reconnect", SYNC_RECONNECT_REQUIRED],
   ["quota", SYNC_QUOTA_REACHED],
 ] as const)
   test(`repeated ${reason} results restore sync attention after local edits`, async () => {
@@ -751,7 +752,7 @@ for (const [reason, refusal] of [
       expect(await next()).toBe(SYNCED);
       expect(await session.database.outbox.count()).toBe(0);
       await runtime.save({ ...note, source: "after the refusal cleared" });
-      expect(await tickAt(now + 2 * SYNC_INTERVAL_MS)).toBe(SYNCED);
+      expect(await tickAt(now + SYNC_INTERVAL_MS + SAVE_INTERVAL_MS)).toBe(SYNCED);
       expect(uploads).toBe(before + 3);
     } finally {
       setSystemTime();
@@ -764,8 +765,9 @@ for (const [reason, refusal] of [
 for (const [reason, status] of [
   ["offline", SYNC_BLOCKED],
   ["connection", SYNC_CONNECTION_FAILED],
+  ["reconnect", SYNC_RECONNECT_REQUIRED],
 ] as const)
-  test(`${reason} failures keep retrying on the normal cadence`, async () => {
+  test(`${reason} failures retry when the next save is due, and the reads between keep saying so`, async () => {
     const key = await createVaultKey();
     const session = createSession({
       owner: `did:plc:${reason}-cadence`,
@@ -794,9 +796,10 @@ for (const [reason, status] of [
         kind: "md",
         source: "waiting for the network",
       });
-      for (let tick = 0; tick < 4; tick++) {
+      const readsPerSave = SAVE_INTERVAL_MS / SYNC_INTERVAL_MS;
+      for (let tick = 0; tick < 7; tick++) {
         expect(await tickAt(start + tick * SYNC_INTERVAL_MS)).toBe(status);
-        expect(uploads).toBe(tick + 1);
+        expect(uploads).toBe(Math.floor(tick / readsPerSave) + 1);
       }
     } finally {
       setSystemTime();
@@ -818,7 +821,7 @@ test.each([
   expect(busyRetryMs(retryAfter)).toBe(wait);
 });
 
-test("a busy refusal retries once after Flow ID's wait, which automatic syncs wait for and a manual sync or lock drops", async () => {
+test("a busy refusal retries once after NOTE's wait, which automatic syncs wait for and a manual sync or lock drops", async () => {
   const key = await createVaultKey();
   const session = createSession({
     owner: "did:plc:busy",
@@ -835,7 +838,8 @@ test("a busy refusal retries once after Flow ID's wait, which automatic syncs wa
     },
     async writeSnapshot(entries) {
       uploads++;
-      if (busy) throw new SyncFailure("busy", "Synthetic busy", 7);
+      if (busy)
+        throw new SyncFailure("busy", "Synthetic busy", { retryAfter: 7 });
       snapshot = { cid: `cid-${uploads}`, entries: structuredClone(entries) };
       return { cid: snapshot.cid };
     },
@@ -864,7 +868,7 @@ test("a busy refusal retries once after Flow ID's wait, which automatic syncs wa
     expect(uploads).toBe(1);
     expect(retries()).toHaveLength(1);
 
-    // Automatic syncs wait for the retry rather than adding uploads to a busy Flow ID.
+    // Automatic syncs wait for the retry rather than adding uploads to a busy NOTE.
     tick(start + SYNC_INTERVAL_MS);
     await localEditsSettle();
     expect(uploads).toBe(1);
@@ -883,13 +887,13 @@ test("a busy refusal retries once after Flow ID's wait, which automatic syncs wa
     expect(uploads).toBe(3);
     expect(cleared(retries()[1]?.call)).toBe(true);
     await runtime.save(pendingNote("after.md"));
-    expect(await tickAt(start + 2 * SYNC_INTERVAL_MS)).toBe(SYNCED);
+    expect(await tickAt(start + 2 * SAVE_INTERVAL_MS)).toBe(SYNCED);
     expect(uploads).toBe(4);
 
-    // The retry itself syncs once Flow ID is free, and the cadence is back after it too.
+    // The retry itself syncs once NOTE is free, and the cadence is back after it too.
     busy = true;
     await runtime.save(pendingNote("busy again.md"));
-    expect(await tickAt(start + 3 * SYNC_INTERVAL_MS)).toBe(SYNC_BUSY);
+    expect(await tickAt(start + 3 * SAVE_INTERVAL_MS)).toBe(SYNC_BUSY);
     expect(uploads).toBe(5);
     busy = false;
     const { retry } = retries()[2] ?? {};
@@ -899,13 +903,13 @@ test("a busy refusal retries once after Flow ID's wait, which automatic syncs wa
     expect(uploads).toBe(6);
     expect(await session.database.outbox.count()).toBe(0);
     await runtime.save(pendingNote("after the retry.md"));
-    expect(await tickAt(start + 4 * SYNC_INTERVAL_MS)).toBe(SYNCED);
+    expect(await tickAt(start + 4 * SAVE_INTERVAL_MS)).toBe(SYNCED);
     expect(uploads).toBe(7);
 
     // A lock drops a retry still waiting.
     busy = true;
     await runtime.save(pendingNote("again.md"));
-    expect(await tickAt(start + 5 * SYNC_INTERVAL_MS)).toBe(SYNC_BUSY);
+    expect(await tickAt(start + 5 * SAVE_INTERVAL_MS)).toBe(SYNC_BUSY);
     expect(uploads).toBe(8);
     const waiting = retries()[3]?.call;
     expect(waiting).toBeDefined();
@@ -919,4 +923,157 @@ test("a busy refusal retries once after Flow ID's wait, which automatic syncs wa
     key.fill(0);
     await session.database.delete();
   }
+});
+
+test("an outage that names a wait is retried once it ends, while reads go on", async () => {
+  const key = await createVaultKey();
+  const session = createSession({
+    owner: "did:plc:hung-host",
+    vault: crypto.randomUUID(),
+    key,
+  });
+  let uploads = 0;
+  let reads = 0;
+  const transport: VaultSnapshotTransport = {
+    version: 2,
+    async readSnapshot() {
+      reads++;
+      return null;
+    },
+    async writeSnapshot() {
+      uploads++;
+      throw new SyncFailure("offline", "Synthetic outage", { retryAfter: 900 });
+    },
+  };
+  const start = Date.now();
+  const { runtime, watch, tickAt } = automaticSyncs(() =>
+    synchronizedRuntime(session, async () => transport),
+  );
+  try {
+    await runtime.sync?.();
+    await watch();
+    await runtime.save(pendingNote("hung.md"));
+    expect(await tickAt(start)).toBe(SYNC_BLOCKED);
+    reads = 0;
+    expect(await tickAt(start + SAVE_INTERVAL_MS)).toBe(SYNC_BLOCKED);
+    expect(await tickAt(start + 899_000)).toBe(SYNC_BLOCKED);
+    expect({ uploads, reads }).toEqual({ uploads: 1, reads: 2 });
+    expect(await tickAt(start + 901_000)).toBe(SYNC_BLOCKED);
+    expect(uploads).toBe(2);
+  } finally {
+    setSystemTime();
+    runtime.lock();
+    key.fill(0);
+    await session.database.delete();
+  }
+});
+
+test("hiding the page saves at once, and hiding it during a sync saves once more after it", async () => {
+  const key = await createVaultKey();
+  const session = createSession({
+    owner: "did:plc:hiding",
+    vault: crypto.randomUUID(),
+    key,
+  });
+  let snapshot: VaultSnapshot | null = null;
+  let uploads = 0;
+  let hold: Promise<void> | null = null;
+  const transport: VaultSnapshotTransport = {
+    version: 2,
+    async readSnapshot() {
+      return structuredClone(snapshot);
+    },
+    async writeSnapshot(entries) {
+      snapshot = { cid: `cid-${++uploads}`, entries: structuredClone(entries) };
+      const { cid } = snapshot;
+      await hold;
+      return { cid };
+    },
+  };
+  const page = Object.assign(new EventTarget(), { visibilityState: "visible" });
+  const hide = () => {
+    page.visibilityState = "hidden";
+    page.dispatchEvent(new Event("visibilitychange"));
+    page.visibilityState = "visible";
+  };
+  Object.defineProperty(globalThis, "document", {
+    configurable: true,
+    value: page,
+  });
+  const runtime = synchronizedRuntime(session, async () => transport);
+  const until = async (count: number) => {
+    while (uploads < count) await localEditsSettle();
+    await runtime.settled();
+  };
+  try {
+    await runtime.sync();
+    await runtime.save(pendingNote("first.md"));
+    hide();
+    await until(1);
+    await runtime.save(pendingNote("second.md"));
+    hide();
+    await until(2);
+
+    const release = Promise.withResolvers<void>();
+    hold = release.promise;
+    await runtime.save(pendingNote("third.md"));
+    hide();
+    while (uploads < 3) await localEditsSettle();
+    await runtime.save(pendingNote("fourth.md"));
+    hide();
+    hide();
+    hold = null;
+    release.resolve();
+    await until(4);
+    expect(await session.database.outbox.count()).toBe(0);
+    expect(uploads).toBe(4);
+  } finally {
+    runtime.lock();
+    Reflect.deleteProperty(globalThis, "document");
+    key.fill(0);
+    await session.database.delete();
+  }
+});
+
+test("a sync reports what it read and how many items it couldn't", async () => {
+  const key = await createVaultKey();
+  const session = createSession({
+    owner: "did:plc:report",
+    vault: crypto.randomUUID(),
+    key,
+  });
+  let reachable = true;
+  const transport: VaultSnapshotTransport = {
+    version: 2,
+    async readSnapshot() {
+      if (!reachable) throw new SyncFailure("connection", "Synthetic outage");
+      return {
+        cid: "cid",
+        entries: [
+          {
+            id: "from-a-newer-client",
+            revision: "1",
+            recordType: "game.flow.note.item",
+            envelope: { version: 1, nonce: "nonce", ciphertext: "ciphertext" },
+            chunkHashes: [],
+            encryptedBlobs: [],
+          },
+        ],
+      };
+    },
+    async writeSnapshot() {
+      throw new Error("Nothing to publish");
+    },
+  };
+  const runtime = synchronizedRuntime(session, async () => transport);
+  try {
+    expect(await runtime.sync()).toEqual({ read: true, unreadable: 1 });
+    reachable = false;
+    expect(await runtime.sync()).toEqual({ read: false, unreadable: 1 });
+  } finally {
+    runtime.lock();
+    key.fill(0);
+    await session.database.delete();
+  }
+  expect(await runtime.sync()).toEqual({ read: false, unreadable: 1 });
 });
