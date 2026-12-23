@@ -64,6 +64,10 @@ By default, a base the device can still place on an older revision counts as an 
 
 Attachments follow the same rules. `listAttachments()` lists them without their bytes (`id`, `path`, `mime`, `size`, `revision`, `digest`), `readAttachment(id)` returns one's bytes, and `saveAttachment({ id, path, bytes, revision, digest })` resolves with the new revision. `rename` and `remove` take a note or an attachment. Moving a note rewrites the links to it; moving an attachment leaves them as written, so save the notes that link to it. If your editor already rewrote links for the new names, push the rewritten notes as they are and tell the move which notes to leave alone: `repairLinks` in the options of `rename(id, path, base, options)` or `saveNote(note, options)` takes `true` (the default, repair every linking note), `false` (repair none), or a function that receives each linking note's path and returns whether to repair it. Repairing a note the editor already fixed would re-target its links wherever names swap or chain. Obsidian, with "Automatically update internal links" on, rewrites only the `.md` notes it indexes, so for a move it made pass `(path) => !path.endsWith(".md")`, and NOTE still repairs `.mdx` notes; for a move it didn't see, keep the default. A `rename` to the path the item already has writes nothing and resolves with its current revision, so it is safe to call as an idempotent "be here" step.
 
+### When a note is deleted for good
+
+Every device that takes the deletion replaces its copy with it, and the text leaves the vault. Only an edit that never reached the host is kept, as a new note named `recovered draft` beside the old place, or in the trash if the person had trashed the note. The same goes for a version the host lost, described next. Earlier versions stay in each device's local history, encrypted, until its budget pushes them out.
+
 ### When the account's host goes back
 
 A host restored from a backup returns an older record. A device never takes older text over its own:

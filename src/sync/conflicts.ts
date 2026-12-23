@@ -24,17 +24,13 @@ export function conflictCopy(
     name: conflictName(local),
   };
 }
-/** `conflictCopy` for an edit whose item another writer deleted. */
+/** `conflictCopy` for an edit whose item another writer deleted. An edit the person trashed stays in the trash. */
 export function draftAfterTombstone(
   local: VaultItem,
   folders: ReadonlySet<string>,
 ): VaultItem {
   return {
-    ...local,
-    id: newId(),
-    parent: besideIn(local, folders),
+    ...conflictCopy(local, folders),
     name: conflictName(local, "recovered draft"),
-    permanent: false,
-    trashed: false,
   };
 }
