@@ -2,19 +2,18 @@ import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import Dexie from "dexie";
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
-import { LINK_DEVICES } from "../src/app/flow-devices.ts";
 import {
   createDeviceSeed,
   type DeviceCheckpoint,
+  type DeviceCredentials,
   type LinkPrompt,
   linkDevice,
-  type NoteDeviceCredentials,
   openDeviceVault,
 } from "../src/index.ts";
 import {
   adminBrowser,
   approveLink,
-  fakeFlowId,
+  fakeNote,
   memoryStore,
   TEST_HOST,
 } from "../src/testing/index.ts";
@@ -23,16 +22,15 @@ import {
 Dexie.dependencies.indexedDB = new IDBFactory();
 Dexie.dependencies.IDBKeyRange = IDBKeyRange;
 
-test("a device links, writes and reads its note and attachment back under Node, at the release's switches", async () => {
+test("a device links, writes and reads its note and attachment back under Node", async () => {
   assert.equal(process.versions.bun, undefined);
   assert.equal("document" in globalThis, false);
-  assert.equal(LINK_DEVICES, true);
-  const note = fakeFlowId();
+  const note = fakeNote();
   const admin = await adminBrowser(note);
   const seed = createDeviceSeed();
   const options = {
     host: TEST_HOST,
-    credentials: memoryStore<NoteDeviceCredentials>(),
+    credentials: memoryStore<DeviceCredentials>(),
     checkpoints: memoryStore<DeviceCheckpoint>(),
     fetch: note.fetch,
   };
@@ -42,7 +40,6 @@ test("a device links, writes and reads its note and attachment back under Node, 
     label: "Build agent",
     onPrompt: shown.resolve,
   });
-  // The approving tab at the release's own switches, as the link page runs it.
   await approveLink(admin, await shown.promise);
   assert.equal((await linking).trust, "handed");
 

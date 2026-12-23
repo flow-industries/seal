@@ -1,7 +1,6 @@
 import Dexie, { type ObservabilitySet } from "dexie";
-import type { RootMetadata } from "../crypto/access-v3.ts";
+import type { AccessMetadata } from "../crypto/access.ts";
 import {
-  authorityOf,
   type EntryAuthority,
   type EntrySigner,
   entrySigner,
@@ -15,11 +14,10 @@ import {
   type CryptoContext,
   decrypt,
   encrypt,
-  createRecoveryFile as generateRecoveryFile,
   parseEnvelope,
 } from "../crypto/index.ts";
 import { repairMovedNoteLinks } from "../links/rename.ts";
-import { conflictName, draftAfterTombstone } from "../sync/conflicts.ts";
+import { conflictCopy, draftAfterTombstone } from "../sync/conflicts.ts";
 import type { EncryptedRecord, RemoteRecord } from "../sync/records.ts";
 import {
   type AttachmentFile,
@@ -115,11 +113,11 @@ export interface SessionOptions extends SessionServices {
    * Who signs this session's writes, which recipients verify signatures and
    * whose admin signatures run by themselves (the unlock decides, knowing how
    * the device came to trust its access). Without it nothing is signed and
-   * every note may run, as in an unsigned vault.
+   * every note may run.
    */
   authorship?: {
     signer?: EntrySigner;
-    access: RootMetadata;
+    access: AccessMetadata;
     runners: RunPolicy;
   };
 }
@@ -145,6 +143,34 @@ export interface ContentSource {
 export interface RevisionBase {
   revision: string;
   digest: string;
+}
+/**
+ * Where a save went instead of its note: another writer (another device's
+ * synced edit, another tab, an agent) changed the note's text after the
+ * revision the change was made on, so the change was kept beside it as this
+ * new note. Its `revision` and `digest` are the base for typing on in it.
+ */
+export interface ConflictCopy extends RevisionBase {
+  id: string;
+  path: string;
+  /** The other writer moved the note to the trash or deleted it, rather than edit it. */
+  removed?: "trashed" | "deleted";
+  /** The copy sync made of this device's unsynced edit to the note when the other change arrived. */
+  earlier?: { id: string; path: string };
+}
+/** The revision a save's content now has; with `kept`, that of the copy it went to instead of the note. */
+export interface SavedNote extends RevisionBase {
+  kept?: ConflictCopy;
+}
+/**
+ * A move asked for on a revision another writer has since replaced. It isn't
+ * applied: the note may have moved or changed meanwhile, so the person
+ * decides again on what is there now.
+ */
+export class ChangedElsewhereError extends Error {
+  constructor() {
+    super("This note changed elsewhere, so NOTE didn’t move it. Try again.");
+  }
 }
 /**
  * A base a write must still be current on: compare-and-swap. Without
@@ -194,13 +220,6 @@ export interface Provenance {
   replaces?: boolean;
 }
 const runnable = (path: string) => /\.(mdx|[jt]sx?)$/iu.test(path);
-/**
- * Whom a session over an unsigned root can check signatures against. That root
- * vouches for nobody, and any key holder could have written it, so such a
- * session runs nothing, signs nothing, and shows everything as not signed. A
- * later sync of an unsigned root doesn't change that.
- */
-const NOBODY: EntryAuthority = [];
 export interface NoteSummary {
   id: string;
   name: string;
@@ -296,6 +315,8 @@ function* linkedItems(
   }
 }
 const ASSET_CHUNK_BYTES = 256_000;
+/** Covers a note's 30 history rows and its stored row, with room for writes that never landed. */
+const SEALED_PER_ITEM = 64;
 const sameBytes = (a: Uint8Array, b: Uint8Array) =>
   a.length === b.length && a.every((byte, index) => byte === b[index]);
 /** Items whose content the person wrote in this operation, so their writes are signed. */
@@ -356,6 +377,14 @@ export class VaultSession {
   private written = new Map<string, Map<string, string | null>>();
   /** Row digests by item, valid while the stored ciphertext stays the same. */
   private digests = new Map<string, { ciphertext: string; digest: string }>();
+  /**
+   * Digests of the rows this session encrypted, newest last, per item: a row
+   * it holds that isn't one came from another writer. A note keeps at most
+   * 30 history rows, so a few more than that per item are all a check needs.
+   */
+  private sealed = new Map<string, string[]>();
+  /** The copy sync last made of this device's unsynced edit to each note, and the sequence of the row it set aside. */
+  private keptBySync = new Map<string, { id: string; sequence: number }>();
   private readonly options: Omit<SessionOptions, "key" | "authorship">;
   constructor(options: SessionOptions) {
     this.options = {
@@ -372,7 +401,7 @@ export class VaultSession {
       ? { ...signer, privateKey: signer.privateKey.slice() }
       : null;
     this.authority = options.authorship
-      ? (authorityOf(options.authorship.access) ?? NOBODY)
+      ? options.authorship.access.recipients
       : null;
     const runners = options.authorship?.runners ?? [];
     this.runners =
@@ -390,8 +419,8 @@ export class VaultSession {
     );
   }
   /** Adopts the access a sync verified, against which every signature is checked from now on. */
-  authorize(access: RootMetadata): void {
-    const authority = authorityOf(access) ?? (this.authority && NOBODY);
+  authorize(access: AccessMetadata): void {
+    const authority = access.recipients;
     if (JSON.stringify(authority) === JSON.stringify(this.authority)) return;
     this.authority = authority;
     this.origins.clear();
@@ -540,6 +569,15 @@ export class VaultSession {
       if (await this.heldCode(item, stored)) lost.unsigned.push(item.name);
       return false;
     }
+    return this.vouchesOn(lost, item, based ?? stored, provenance);
+  }
+  /** `vouchesDerived` for a change made on `shown`, the row the person saw. */
+  private async vouchesOn(
+    lost: TrustLoss,
+    item: VaultItem,
+    shown: StoredRevision | undefined,
+    provenance: Provenance,
+  ): Promise<boolean> {
     const sources = await this.sourceRevisions(provenance.sources ?? []);
     const found = sources.filter((source) => source !== null);
     // A replacing write with nothing to vouch for it vouches for nothing.
@@ -549,7 +587,7 @@ export class VaultSession {
       this.carries(
         lost,
         item,
-        provenance.replaces ? undefined : (based ?? stored),
+        provenance.replaces ? undefined : shown,
         ...found,
       )
     );
@@ -588,6 +626,55 @@ export class VaultSession {
     const stored = await this.database.items.get(id);
     if (!stored) return true;
     return !!base && (await this.staleBase(id, stored, base)) !== null;
+  }
+  /**
+   * Whether another writer (another device's synced edit, another tab, an
+   * agent) wrote note `id` after the revision a save names, so the save must
+   * not silently replace their change. `shown` is that revision's row, or
+   * null when this session can't place it and the stored row isn't its own.
+   * Undefined when the base is current or followed only by this session's
+   * own rows, and for a save that names no base.
+   */
+  private async otherWriterSince(
+    id: string,
+    stored: StoredRevision,
+    base: RevisionBase | undefined,
+  ): Promise<{ shown: StoredRevision | null } | undefined> {
+    if (!base) return undefined;
+    const shown = await this.staleBase(id, stored, base);
+    if (shown === undefined) return undefined;
+    const later = shown
+      ? await this.database.history
+          .where("id")
+          .equals(id)
+          .filter((row) => row.sequence > shown.sequence)
+          .toArray()
+      : [];
+    const sealed = this.sealed.get(id) ?? [];
+    for (const row of [...later, stored])
+      if (!sealed.includes(await this.digestOf(row))) return { shown };
+    return undefined;
+  }
+  /** The folders still in the notepad, beside which a conflict copy may sit (`conflictCopy`). */
+  private async liveFolders(
+    items?: readonly VaultItem[],
+  ): Promise<Set<string>> {
+    const live = (items ?? (await this.metadata(await this.storedItems())))
+      .filter((item) => item.kind === "folder" && !item.trashed)
+      .map((item) => item.id);
+    return new Set(live);
+  }
+  /** Where `row` would sit among `visible` today, or undefined when its folder is gone. */
+  private async pathOf(
+    row: StoredRevision,
+    visible: VaultItem[],
+  ): Promise<string | undefined> {
+    const item = await this.read(row, false);
+    if (item.parent === null) return safeSegment(item.name);
+    const folder = paths(visible).get(item.parent);
+    return folder === undefined
+      ? undefined
+      : `${folder}/${safeSegment(item.name)}`;
   }
   /** Whether `revision` descends, through this session's own writes alone, from `base`. */
   private continues(id: string, revision: string, base: string): boolean {
@@ -770,6 +857,9 @@ export class VaultSession {
       encryptedBlobs,
       chunkHashes,
     };
+    const sealed = this.sealed.get(item.id) ?? [];
+    sealed.push(await revisionDigest(prepared));
+    this.sealed.set(item.id, sealed.slice(-SEALED_PER_ITEM));
     const signer = vouched ? this.listedSigner() : null;
     if (!signer) return prepared;
     const author = await signEntry(prepared, this.entryContext(), signer);
@@ -1378,8 +1468,17 @@ export class VaultSession {
   async listTrash(): Promise<NoteSummary[]> {
     return (await this.readMetadata()).trash;
   }
-  /** `endorsed`: as for `remove`. */
-  async restore(id: string, endorsed?: string): Promise<string> {
+  /**
+   * Brings a trashed note back under a new id, at the top of the notepad.
+   * `inPlace` puts it back in the folder it was trashed from instead, while
+   * that folder is still there and holds no other item of its name.
+   * `endorsed`: as for `remove`.
+   */
+  async restore(
+    id: string,
+    endorsed?: string,
+    inPlace = false,
+  ): Promise<string> {
     const stored = endorsed
       ? await this.shown(id, endorsed)
       : await this.database.items.get(id);
@@ -1387,15 +1486,28 @@ export class VaultSession {
     const item = await this.read(stored);
     if (!item.trashed || item.permanent)
       throw new Error("Item is not recoverable trash");
-    const restored = {
+    const visible = (await this.items()).filter((item) => !item.trashed);
+    const back = {
       ...item,
       id: newId(),
-      parent: null,
       trashed: false,
       permanent: false,
       revisionCounter: 1,
     };
-    paths([...(await this.items()).filter((item) => !item.trashed), restored]);
+    const restored: VaultItem = { ...back, parent: null };
+    if (
+      inPlace &&
+      visible.some(
+        (folder) => folder.kind === "folder" && folder.id === item.parent,
+      )
+    )
+      try {
+        paths([...visible, back]);
+        restored.parent = item.parent;
+      } catch {
+        // Another item took its name there; the top of the notepad still has room.
+      }
+    paths([...visible, restored]);
     const lost = noLoss();
     const vouched =
       (!!endorsed && this.signsAsAdmin()) ||
@@ -1596,6 +1708,8 @@ export class VaultSession {
    * content now has, which names the next save's base: the row written, the
    * stored row when nothing needed writing, or `base` itself when the view's
    * content isn't what is stored (an unedited older view, or a move of one).
+   * When another writer changed the note's text after `base`, the change is
+   * kept beside it instead, and the save resolves with that copy in `kept`.
    */
   async saveNote(
     id: string,
@@ -1604,7 +1718,7 @@ export class VaultSession {
     provenance?: Provenance,
     base?: WriteBase,
     move: MoveOptions = {},
-  ): Promise<RevisionBase> {
+  ): Promise<SavedNote> {
     return this.writeNote(id, path, source, "upsert", provenance, base, move);
   }
   private async writeNote(
@@ -1615,7 +1729,7 @@ export class VaultSession {
     provenance?: Provenance,
     base?: WriteBase,
     { repairLinks }: MoveOptions = {},
-  ): Promise<RevisionBase> {
+  ): Promise<SavedNote> {
     if (!/\.mdx?$/iu.test(path))
       throw new Error("Note path must end in .md or .mdx");
     const baseline = await this.storedItems();
@@ -1627,17 +1741,57 @@ export class VaultSession {
     if (mode === "upsert" && baseline.some((item) => item.id === id)) {
       const metadata = await this.metadata(baseline);
       const previous = metadata.find((item) => item.id === id);
+      const stored = baseline.find((value) => value.id === id);
+      const visible = metadata.filter((item) => !item.trashed);
+      const bytes = new TextEncoder().encode(source);
+      const elsewhere =
+        previous?.kind === "note" && stored
+          ? await this.otherWriterSince(id, stored, base)
+          : undefined;
+      if (elsewhere && stored && previous) {
+        const after = (await this.read(stored)).bytes;
+        const removed = previous.permanent
+          ? "deleted"
+          : previous.trashed
+            ? "trashed"
+            : undefined;
+        const { shown } = elsewhere;
+        if (!shown) {
+          // A base this session can't place may be any old copy: keep both whenever the text differs.
+          if (!sameBytes(bytes, after))
+            return this.keepBeside(baseline, visible, stored, null, bytes, {
+              provenance,
+              removed,
+            });
+        } else {
+          const before = (await this.read(shown)).bytes;
+          const moving =
+            path !== paths(visible).get(id) &&
+            path !== (await this.pathOf(shown, visible));
+          if (sameBytes(bytes, before) || sameBytes(bytes, after)) {
+            if (moving) throw new ChangedElsewhereError();
+            return sameBytes(bytes, after) || !base
+              ? this.baseOf(stored)
+              : base;
+          }
+          if (removed || moving || !sameBytes(after, before))
+            return this.keepBeside(baseline, visible, shown, shown, bytes, {
+              provenance,
+              removed,
+            });
+        }
+      }
       if (!previous || previous.kind !== "note" || previous.trashed)
         throw new Error("Item is not an active note");
-      const visible = metadata.filter((item) => !item.trashed);
-      if (paths(visible).get(id) === path) {
+      // Another writer that changed only the note's path or signature keeps its path: the change was made on the same text.
+      const keepsTheirPath = !!elsewhere?.shown;
+      if (keepsTheirPath || paths(visible).get(id) === path) {
         const item: VaultItem = {
           ...previous,
           format: previous.name.toLowerCase().endsWith(".mdx") ? "mdx" : "md",
-          bytes: new TextEncoder().encode(source),
+          bytes,
           updatedAt: new Date().toISOString(),
         };
-        const stored = baseline.find((value) => value.id === id);
         const lost = noLoss();
         let vouched: boolean;
         if (!provenance && !this.signsAsAdmin()) {
@@ -1647,7 +1801,7 @@ export class VaultSession {
           vouched = typed === "typed";
           if (typed === "unplaced" && (await this.heldCode(item, stored)))
             lost.unsigned.push(item.name);
-        } else
+        } else {
           vouched = await this.vouchesDerived(
             lost,
             item,
@@ -1655,6 +1809,10 @@ export class VaultSession {
             provenance ?? {},
             base,
           );
+          // Their row gave the note its name and format, so it vouches too: a rename to `.mdx` must not run on the person's signature.
+          if (vouched && keepsTheirPath)
+            vouched = await this.carries(lost, item, stored);
+        }
         // An unchanged save would only drop the signature of code another admin signed.
         if (
           !vouched &&
@@ -1687,23 +1845,6 @@ export class VaultSession {
     if (mode === "rename" && paths(visible).get(id) === path) {
       const row = baseline.find((value) => value.id === id);
       if (row) return this.baseOf(row);
-    }
-    // A device's move of a view it didn't edit, made before a newer revision arrived, keeps that revision's text.
-    const view = base;
-    const renamesOnly =
-      !!previous &&
-      source !== undefined &&
-      !provenance &&
-      !this.signsAsAdmin() &&
-      (await this.movesUneditedView(
-        previous,
-        baseline.find((value) => value.id === id),
-        source,
-        base,
-      ));
-    if (renamesOnly) {
-      source = undefined;
-      base = undefined;
     }
     const { name, parent, folders } = this.folderForPath(path, visible);
     const timestamp = new Date().toISOString();
@@ -1806,7 +1947,7 @@ export class VaultSession {
     if (!row) throw new Error("Missing written note");
     this.wrote(id, base?.revision, row.revision);
     this.reportTrustLoss(lost);
-    return renamesOnly && view ? view : row;
+    return row;
   }
   /**
    * After a typed save that wrote nothing, the revision the caller's view
@@ -1824,22 +1965,89 @@ export class VaultSession {
     return this.baseOf(stored);
   }
   /**
-   * Whether a typed save to a new path carries, unedited, an older view than
-   * the stored row: writing its bytes would revert the newer text, so the
-   * save is only a rename.
+   * Keeps `bytes`, a change made on `shown`, beside a note another writer
+   * changed or removed since, leaving the note as it is. The copy is named
+   * after `from` and placed beside it as sync keeps a pending edit that meets
+   * a remote change (`conflictCopy`, `draftAfterTombstone`), takes a path
+   * nothing else holds, and is signed by the rules the replaced save would
+   * have followed; over a base this session can't place (`shown` null), it
+   * is unsigned, as `typedHere` treats an `unplaced` save.
    */
-  private async movesUneditedView(
-    previous: VaultItem,
-    stored: StoredRevision | undefined,
-    source: string,
-    base: RevisionBase | undefined,
-  ): Promise<boolean> {
-    const bytes = new TextEncoder().encode(source);
-    if (!base || sameBytes(bytes, previous.bytes)) return false;
-    return (
-      (await this.typedHere({ ...previous, bytes }, stored, base)) ===
-      "unchanged"
+  private async keepBeside(
+    baseline: StoredRevision[],
+    visible: VaultItem[],
+    from: StoredRevision,
+    shown: StoredRevision | null,
+    bytes: Uint8Array,
+    {
+      provenance,
+      removed,
+    }: { provenance?: Provenance; removed?: "trashed" | "deleted" },
+  ): Promise<SavedNote> {
+    const view = await this.read(from, false);
+    const index = paths(visible);
+    const taken = new Set(
+      [...index.values()].map((path) => this.pathName(path)),
     );
+    const folders = await this.liveFolders(visible);
+    const at = ({ parent, name }: VaultItem) =>
+      parent === null ? name : `${index.get(parent)}/${name}`;
+    const keep = removed === "deleted" ? draftAfterTombstone : conflictCopy;
+    const draft = () =>
+      keep(
+        {
+          ...view,
+          format: view.name.toLowerCase().endsWith(".mdx") ? "mdx" : "md",
+          bytes,
+          updatedAt: new Date().toISOString(),
+          trashed: false,
+          permanent: false,
+        },
+        folders,
+      );
+    let copy = draft();
+    for (let attempt = 1; taken.has(this.pathName(at(copy))); attempt++) {
+      if (attempt === 8) throw new Error("Filesystem path collision");
+      copy = draft();
+    }
+    const lost = noLoss();
+    let vouched = false;
+    if (!shown) {
+      if (await this.heldCode(copy, from)) lost.unsigned.push(copy.name);
+    }
+    // A device's or agent's typing is signed as its own, as `typedHere` signs it in place.
+    else if (!provenance && !this.signsAsAdmin()) vouched = true;
+    else
+      vouched =
+        (provenance?.endorsed === true && this.signsAsAdmin()) ||
+        (await this.vouchesOn(lost, copy, shown, provenance ?? {}));
+    const written = await this.commitPathChanges(
+      baseline,
+      [...visible, copy],
+      [copy],
+      new Map([[copy.id, vouched]]),
+    );
+    const row = written.get(copy.id);
+    if (!row) throw new Error("Missing conflict copy");
+    this.wrote(copy.id, undefined, row.revision);
+    this.reportTrustLoss(lost);
+    const result: ConflictCopy = {
+      id: copy.id,
+      path: at(copy),
+      revision: row.revision,
+      digest: row.digest,
+    };
+    if (removed) result.removed = removed;
+    const earlier = this.keptBySync.get(from.id);
+    const earlierPath = earlier && index.get(earlier.id);
+    if (
+      earlier &&
+      earlierPath &&
+      (!shown || shown.sequence <= earlier.sequence)
+    )
+      result.earlier = { id: earlier.id, path: earlierPath };
+    this.keptBySync.delete(from.id);
+    return { revision: row.revision, digest: row.digest, kept: result };
   }
   /** `endorsed` lets the person sign the note they compose into, and the note an extract rewrites, whatever their sources. */
   async compose(
@@ -2173,12 +2381,7 @@ export class VaultSession {
     if (!pending) return;
     const local = await this.read(pending);
     if (!local.permanent) {
-      const draft = {
-        ...local,
-        id: newId(),
-        parent: null,
-        name: conflictName(local),
-      };
+      const draft = conflictCopy(local, await this.liveFolders());
       const lost = noLoss();
       await this.persist(draft, await this.carries(lost, draft, pending));
       this.reportTrustLoss(lost);
@@ -2289,14 +2492,10 @@ export class VaultSession {
         (remoteItem.revisionCounter ?? 0) <= (current.revisionCounter ?? 1) &&
         !remoteItem.permanent
       ) {
-        const copy = {
-          ...remoteItem,
-          id: newId(),
-          parent: null,
-          trashed: false,
-          permanent: false,
-          name: conflictName(remoteItem),
-        };
+        const copy = conflictCopy(
+          { ...remoteItem, trashed: false, permanent: false },
+          await this.liveFolders(),
+        );
         const lost = noLoss();
         await this.persist(copy, await this.carries(lost, copy, stored));
         await this.persist(
@@ -2313,15 +2512,11 @@ export class VaultSession {
       pending ?? (observed && remoteItem.permanent ? observed : null);
     if (conflictingLocal && conflictingLocal.revision !== record.revision) {
       const local = await this.read(conflictingLocal);
+      const folders = await this.liveFolders();
       const draft =
         record.$type === "game.flow.note.tombstone"
-          ? draftAfterTombstone(local)
-          : {
-              ...local,
-              id: newId(),
-              parent: null,
-              name: conflictName(local),
-            };
+          ? draftAfterTombstone(local, folders)
+          : conflictCopy(local, folders);
       if (!local.permanent) {
         const lost = noLoss();
         await this.persist(
@@ -2329,6 +2524,11 @@ export class VaultSession {
           await this.carries(lost, draft, conflictingLocal),
         );
         this.reportTrustLoss(lost);
+        if (pending && observed)
+          this.keptBySync.set(record.id, {
+            id: draft.id,
+            sequence: observed.sequence,
+          });
       }
     }
 
@@ -2562,17 +2762,6 @@ export class VaultSession {
       return note ? [{ ...note, line: hit.line }] : [];
     });
   }
-  async createRecoveryFile() {
-    if (!this.key) throw new Error("Vault locked");
-    const generation = this.generation;
-    const file = await generateRecoveryFile(
-      this.key,
-      this.context("recovery", "vault-key-v1"),
-    );
-    if (!this.key || generation !== this.generation)
-      throw new Error("Vault locked");
-    return file;
-  }
   lock(): void {
     this.generation++;
     this.storedCache.clear();
@@ -2594,6 +2783,8 @@ export class VaultSession {
     this.authorityListeners.clear();
     this.written.clear();
     this.digests.clear();
+    this.sealed.clear();
+    this.keptBySync.clear();
     this.database.close();
   }
 }

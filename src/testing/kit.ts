@@ -1,7 +1,7 @@
 /**
- * The in-memory Flow ID kit with its insides exposed, for this package's own
- * tests. Plugins use `./index.ts`, whose types are the supported surface.
- * Synthetic keys only; nothing here is for production.
+ * NOTE's server and the account's host with their insides exposed, for this
+ * package's own tests. Plugins use `./index.ts`, whose types are the
+ * supported surface. Synthetic keys only; nothing here is for production.
  */
 import sodium from "libsodium-wrappers-sumo";
 import { localRuntime } from "../app/local-runtime.ts";
@@ -18,10 +18,9 @@ import {
 import {
   nextSequence,
   passkeyAdmin,
-  recipientsOf,
   seedRecipientFromKeys,
   type VaultRecipient,
-} from "../crypto/access-v3.ts";
+} from "../crypto/access.ts";
 import { CHUNK_BYTES } from "../crypto/container.ts";
 import {
   deviceAuthorizeMessage,
@@ -30,74 +29,74 @@ import {
 } from "../crypto/link.ts";
 import type { LinkPrompt } from "../device/client.ts";
 import {
-  AuthVaultTransport,
+  DEVICE_ACCESS_PREFIX,
+  DEVICE_REFRESH_PREFIX,
+  type DeviceRequest,
+  NoteError,
+  vaultUri,
+} from "../note/types.ts";
+import { blobCid } from "../note/vault.ts";
+import {
   readVerifiedVaultRoot,
-  type VaultOperation,
-  type VaultRecordV2,
+  type StoredVault,
+  type VaultRecord,
+  VaultTransport,
   type VaultTransportRpc,
 } from "../sync/vault-transport.ts";
 
-/** The account every fake Flow ID here serves. */
+/** The account every fake here serves. */
 export const TEST_DID = "did:plc:devicee2e";
-/** The Flow ID origin to pass as `DeviceOptions.host`. */
-export const TEST_HOST = "https://id.example";
-/** The vault record's AT URI for `TEST_DID`, as the fake PDS answers it. */
-export const TEST_VAULT_URI = `at://${TEST_DID}/industries.flow.note.vault/vault`;
+/** The NOTE origin to pass as `DeviceOptions.host`. */
+export const TEST_HOST = "https://note.example";
+/** The host that account's vault lives on. */
+export const TEST_PDS = "https://pds.example";
+/** The vault record's AT URI for `TEST_DID`, as the host answers it. */
+export const TEST_VAULT_URI = vaultUri(TEST_DID);
 const did = TEST_DID;
 const uri = TEST_VAULT_URI;
+const refuse = (code: string, status: number) =>
+  Response.json({ code }, { status });
 
+interface LinkRequest {
+  userCode: string;
+  body: DeviceRequest;
+  deviceId?: string;
+  redeemed?: boolean;
+}
 /**
- * Flow ID's device grant and NOTE transport, and the PDS behind them, in
- * memory. Device-token puts follow Flow ID's rule: compare-and-swap, then
- * `accessSalt` and `access` byte-identical to the record they replace.
+ * NOTE's server, the did:plc directory and the account's host, in memory
+ * behind one `fetch`. A device's writes follow the server's rule:
+ * compare-and-swap, then `accessSalt` and `access` byte-identical to the
+ * record they replace.
  */
-export function fakeFlowId() {
-  let record: { cid: string; value: VaultRecordV2 } | null = null;
+export function fakeNote() {
+  let record: StoredVault | null = null;
   let commits = 0;
+  let connected = true;
   const blobs = new Map<string, Uint8Array>();
-  const requests = new Map<
-    string,
-    {
-      userCode: string;
-      body: Record<string, string>;
-      deviceId?: string;
-      redeemed?: boolean;
-    }
-  >();
+  const requests = new Map<string, LinkRequest>();
   const tokens = new Map<string, string>();
+  const refreshes = new Map<string, string>();
   const violations: string[] = [];
-  const authorized: Record<string, string>[] = [];
-  function put(
-    operation: Extract<VaultOperation, { method: "put" }>,
-    device: boolean,
-  ) {
-    if (operation.swapRecord !== (record?.cid ?? null))
-      return Response.json({ code: "CONFLICT" }, { status: 409 });
+  const authorized: DeviceRequest[] = [];
+  const reads: string[] = [];
+  function put(value: VaultRecord, swapRecord: string | null, device: boolean) {
+    if (swapRecord !== (record?.cid ?? null)) return refuse("CONFLICT", 409);
     if (
       device &&
       (!record ||
-        record.value.accessSalt !== operation.record.accessSalt ||
-        JSON.stringify(record.value.access) !==
-          JSON.stringify(operation.record.access))
+        record.value.accessSalt !== value.accessSalt ||
+        JSON.stringify(record.value.access) !== JSON.stringify(value.access))
     ) {
       violations.push("device rewrote access");
-      return Response.json({ code: "ACCESS_CHANGED" }, { status: 403 });
+      return refuse("ACCESS_CHANGE_FORBIDDEN", 403);
     }
-    record = {
-      cid: `cid-${++commits}`,
-      value: structuredClone(operation.record),
-    };
-    return Response.json({ cid: record.cid, uri });
+    record = { uri, cid: `cid-${++commits}`, value: structuredClone(value) };
+    return Response.json({ uri, cid: record.cid });
   }
-  function read() {
-    return record
-      ? Response.json({ uri, cid: record.cid, value: record.value })
-      : Response.json({ code: "NOTE_NOT_FOUND" }, { status: 404 });
-  }
-  function upload(bytes: Uint8Array) {
-    if (bytes.length !== CHUNK_BYTES)
-      return Response.json({ code: "INVALID_BODY" }, { status: 400 });
-    const cid = `blob-${blobs.size + 1}`;
+  async function upload(bytes: Uint8Array) {
+    if (bytes.length !== CHUNK_BYTES) return refuse("INVALID_BODY", 400);
+    const cid = await blobCid(bytes);
     blobs.set(cid, bytes.slice());
     return Response.json({
       blob: {
@@ -108,136 +107,161 @@ export function fakeFlowId() {
       },
     });
   }
+  async function answer(response: Response) {
+    const body = await response.json();
+    if (!response.ok) throw new NoteError(body.code, response.status);
+    return body;
+  }
   const browserRpc: VaultTransportRpc = {
-    records: async (operation) => {
-      const response =
-        operation.method === "read" ? read() : put(operation, false);
-      const body = await response.json();
-      if (!response.ok) throw body;
-      return body;
-    },
-    upload: async (bytes) => await upload(bytes).json(),
+    read: async () => structuredClone(record),
+    put: async (value, swapRecord) => answer(put(value, swapRecord, false)),
+    upload: async (bytes) => answer(await upload(bytes)),
     download: async (cid) => {
       const bytes = blobs.get(cid);
-      if (!bytes) throw { code: "NOT_FOUND" };
+      if (!bytes) throw new NoteError("PDS_UNAVAILABLE", 404);
       return bytes.slice();
     },
   };
-  async function fetch(url: string, init: RequestInit): Promise<Response> {
-    const path = new URL(url).pathname;
-    if (path === "/api/atproto/note/device/authorize") {
-      const body = JSON.parse(String(init.body));
-      authorized.push(body);
-      await sodium.ready;
-      // Flow ID's check (`provesNoteDeviceKey`): the device signed its keys and commitment.
-      if (
-        !sodium.crypto_sign_verify_detached(
-          sodium.from_base64(
-            body.proof ?? "",
-            sodium.base64_variants.URLSAFE_NO_PADDING,
-          ),
-          deviceAuthorizeMessage(body),
-          sodium.from_base64(
-            body.signPublicKey,
-            sodium.base64_variants.URLSAFE_NO_PADDING,
-          ),
-        )
+  function issue(deviceId: string) {
+    const accessToken = `${DEVICE_ACCESS_PREFIX}${crypto.randomUUID()}`;
+    const refreshToken = `${DEVICE_REFRESH_PREFIX}${crypto.randomUUID()}`;
+    tokens.set(accessToken, deviceId);
+    refreshes.set(refreshToken, deviceId);
+    return Response.json({
+      accessToken,
+      refreshToken,
+      expiresIn: 900,
+      deviceId,
+      did,
+    });
+  }
+  async function authorize(body: DeviceRequest) {
+    authorized.push(body);
+    await sodium.ready;
+    const decode = (value: string) =>
+      sodium.from_base64(value, sodium.base64_variants.URLSAFE_NO_PADDING);
+    if (
+      !sodium.crypto_sign_verify_detached(
+        decode(body.proof),
+        deviceAuthorizeMessage(body),
+        decode(body.signPublicKey),
       )
-        return Response.json({ code: "PROOF_INVALID" }, { status: 400 });
-      const deviceCode = `fndc_${crypto.randomUUID()}`;
-      const userCode = "BCDF-GHJK";
-      requests.set(deviceCode, { userCode, body });
-      return Response.json({
-        deviceCode,
-        userCode,
-        verificationUri: `https://note.example/link?code=${userCode}`,
-        interval: 1,
-        expiresIn: 600,
-      });
+    )
+      return refuse("PROOF_INVALID", 400);
+    const deviceCode = `fndc_${crypto.randomUUID()}`;
+    const userCode = "BCDF-GHJK";
+    requests.set(deviceCode, { userCode, body });
+    return Response.json({ deviceCode, userCode, interval: 1, expiresIn: 600 });
+  }
+  function redeem(deviceCode: string) {
+    const pending = requests.get(deviceCode);
+    if (!pending || pending.redeemed) return refuse("INVALID_GRANT", 400);
+    if (!pending.deviceId) return refuse("AUTHORIZATION_PENDING", 400);
+    pending.redeemed = true;
+    return issue(pending.deviceId);
+  }
+  function refresh(refreshToken: string) {
+    const deviceId = refreshes.get(refreshToken);
+    refreshes.delete(refreshToken);
+    return deviceId ? issue(deviceId) : refuse("INVALID_GRANT", 400);
+  }
+  function revokeDevice(deviceId: string | undefined) {
+    for (const issued of [tokens, refreshes])
+      for (const [token, holder] of issued)
+        if (holder === deviceId) issued.delete(token);
+    return Response.json({});
+  }
+  function publicRead(url: URL) {
+    reads.push(url.pathname);
+    if (url.pathname === "/xrpc/com.atproto.repo.getRecord")
+      return record
+        ? Response.json(record)
+        : Response.json({ error: "RecordNotFound" }, { status: 400 });
+    const bytes = blobs.get(url.searchParams.get("cid") ?? "");
+    return bytes
+      ? new Response(bytes.slice())
+      : Response.json({ error: "BlobNotFound" }, { status: 404 });
+  }
+  async function noteApi(path: string, init: RequestInit): Promise<Response> {
+    if (path === "/api/devices/authorize")
+      return authorize(JSON.parse(String(init.body)));
+    if (path === "/api/devices/token")
+      return redeem(JSON.parse(String(init.body)).deviceCode);
+    if (path === "/api/devices/refresh")
+      return refresh(JSON.parse(String(init.body)).refreshToken);
+    const token = new Headers(init.headers).get("Authorization") ?? "";
+    const deviceId = tokens.get(token.slice("Bearer ".length));
+    if (!deviceId) return refuse("SIGN_IN_REQUIRED", 401);
+    if (path === "/api/devices/revoke") return revokeDevice(deviceId);
+    if (!connected) return refuse("RECONNECT_REQUIRED", 403);
+    if (path === "/api/vault/record") {
+      const { record: value, swapRecord } = JSON.parse(String(init.body));
+      return put(value, swapRecord, true);
     }
-    if (path === "/api/atproto/note/device/token") {
-      const pending = requests.get(JSON.parse(String(init.body)).deviceCode);
-      if (!pending)
-        return Response.json({ code: "INVALID_GRANT" }, { status: 400 });
-      if (!pending.deviceId)
-        return Response.json(
-          { code: "AUTHORIZATION_PENDING" },
-          { status: 400 },
-        );
-      if (pending.redeemed)
-        return Response.json({ code: "INVALID_GRANT" }, { status: 400 });
-      pending.redeemed = true;
-      const accessToken = `fnd_${crypto.randomUUID()}`;
-      tokens.set(accessToken, pending.deviceId);
-      return Response.json({
-        accessToken,
-        refreshToken: `fndr_${crypto.randomUUID()}`,
-        expiresIn: 900,
-        deviceId: pending.deviceId,
-        userId: "owner",
-        did,
-      });
-    }
-    if (path === "/api/atproto/note/device/refresh")
-      return Response.json({ code: "INVALID_GRANT" }, { status: 400 });
-    const token =
-      new Headers(init.headers).get("Authorization")?.slice("Bearer ".length) ??
-      "";
-    if (!tokens.has(token))
-      return Response.json({ code: "SIGN_IN_REQUIRED" }, { status: 401 });
-    if (path === "/api/atproto/note/records") {
-      // SAFETY: only the SDK's device transport posts here, with an operation it typed as a NoteOperation.
-      const operation = JSON.parse(String(init.body)) as VaultOperation;
-      return operation.method === "read" ? read() : put(operation, true);
-    }
-    if (path === "/api/atproto/note/upload")
-      // SAFETY: the SDK's device transport posts each chunk as raw bytes.
+    if (path === "/api/vault/blob")
+      // SAFETY: the device client posts each chunk as raw bytes.
       return upload(new Uint8Array(init.body as ArrayBuffer));
-    if (path === "/api/atproto/note/download") {
-      const bytes = blobs.get(JSON.parse(String(init.body)).cid);
-      return bytes
-        ? new Response(bytes.slice())
-        : Response.json({ code: "NOT_FOUND" }, { status: 404 });
-    }
-    return Response.json({ code: "NOT_FOUND" }, { status: 404 });
+    return refuse("NOT_FOUND", 404);
+  }
+  async function fetch(url: string, init: RequestInit): Promise<Response> {
+    init.signal?.throwIfAborted();
+    const target = new URL(url);
+    if (target.origin === TEST_HOST) return noteApi(target.pathname, init);
+    if (target.origin === TEST_PDS) return publicRead(target);
+    if (url === `https://plc.directory/${did}`)
+      return Response.json({
+        id: did,
+        service: [
+          {
+            id: "#atproto_pds",
+            type: "AtprotoPersonalDataServer",
+            serviceEndpoint: TEST_PDS,
+          },
+        ],
+      });
+    return refuse("NOT_FOUND", 404);
+  }
+  function waiting(userCode: string) {
+    for (const pending of requests.values())
+      if (
+        normalizeUserCode(pending.userCode) === normalizeUserCode(userCode) &&
+        !pending.deviceId
+      )
+        return pending;
+    throw new NoteError("DEVICE_CODE_INVALID", 404);
   }
   return {
     fetch,
     browserRpc,
     violations,
-    /** Everything Flow ID received at `authorize`. */
+    /** Everything NOTE received at `authorize`. */
     authorized,
+    /** The path of every public read, in order. */
+    reads,
     record: () => record,
-    /** Flow ID revokes every device: their tokens stop and refreshes are refused. */
-    revokeAll: () => tokens.clear(),
-    lookup(userCode: string) {
-      for (const pending of requests.values())
-        if (
-          normalizeUserCode(pending.userCode) === normalizeUserCode(userCode) &&
-          !pending.deviceId
-        )
-          return pending.body;
-      throw new Error("DEVICE_CODE_INVALID");
+    /** Every device is unlinked: their tokens stop and refreshes are refused. */
+    revokeAll() {
+      tokens.clear();
+      refreshes.clear();
     },
+    /** Withdraws or restores NOTE's permission to save for the account, as the person can at their host. */
+    setConnected(value: boolean) {
+      connected = value;
+    },
+    lookup: (userCode: string) => waiting(userCode).body,
     approve(userCode: string) {
-      for (const pending of requests.values())
-        if (
-          normalizeUserCode(pending.userCode) === normalizeUserCode(userCode) &&
-          !pending.deviceId
-        ) {
-          pending.deviceId = crypto.randomUUID();
-          return pending.deviceId;
-        }
-      throw new Error("DEVICE_CODE_INVALID");
+      const deviceId = crypto.randomUUID();
+      waiting(userCode).deviceId = deviceId;
+      return deviceId;
     },
   };
 }
 
-export type FakeFlowId = ReturnType<typeof fakeFlowId>;
+export type FakeNote = ReturnType<typeof fakeNote>;
 
 /** The approving browser: a passkey port that publishes through the browser session, as a passkey app does. Its new vault also lists `admins`. */
 export async function adminBrowser(
-  note: FakeFlowId,
+  note: FakeNote,
   admins: readonly VaultRecipient[] = [],
 ) {
   const key = new Uint8Array(32).fill(9);
@@ -254,7 +278,7 @@ export async function adminBrowser(
     },
     "created",
   );
-  const created = new AuthVaultTransport(note.browserRpc, {
+  const created = new VaultTransport(note.browserRpc, {
     key,
     did,
     ...state,
@@ -263,23 +287,17 @@ export async function adminBrowser(
   created.stop();
   let checkpoint: CheckpointPolicy | null = savedCheckpoint(state);
   const port: UnlockPort = {
-    current: () => ({
-      userId: "owner",
-      did,
-      credentialId: "connected",
-      sessionVersion: 1,
-    }),
+    current: () => ({ did, sessionVersion: 1 }),
     checkpoint: async () => checkpoint,
     saveCheckpoint: async (value) => {
       checkpoint = value;
     },
-    resolve: async () => ({ did, active: true, authorized: true }),
     readHeader: async () => {
       const current = note.record();
       return current ? { header: current.value, cid: current.cid } : null;
     },
     publish: async (publishedKey, published, expectedCid) => {
-      const reader = new AuthVaultTransport(note.browserRpc, {
+      const reader = new VaultTransport(note.browserRpc, {
         key: publishedKey,
         did,
         ...published,
@@ -289,7 +307,7 @@ export async function adminBrowser(
       reader.stop();
       if (previous?.cid !== expectedCid)
         throw new Error("Vault changed during recovery");
-      const writer = new AuthVaultTransport(note.browserRpc, {
+      const writer = new VaultTransport(note.browserRpc, {
         key: publishedKey,
         did,
         ...published,
@@ -297,7 +315,10 @@ export async function adminBrowser(
       await writer.writeSnapshot(previous.entries, expectedCid);
       writer.stop();
     },
-    evaluatePrf: async () => prf.slice(),
+    evaluatePrf: async () => ({
+      credentialId: "connected",
+      prf: prf.slice(),
+    }),
     runtime: (session) => localRuntime(session),
   };
   return { note, key, port, state, admin };
@@ -314,13 +335,13 @@ export async function approveLink(admin: AdminBrowser, prompt: LinkPrompt) {
   await addVaultRecipient(admin.port, {
     recipient: await seedRecipientFromKeys(
       "device",
-      pending.boxPublicKey ?? "",
-      pending.signPublicKey ?? "",
-      pending.label ?? "",
+      pending.boxPublicKey,
+      pending.signPublicKey,
+      pending.label,
     ),
     link: {
       secret: typedPairingCode(prompt.pairingCode),
-      commitment: pending.commitment ?? "",
+      commitment: pending.commitment,
       approve: async () => admin.note.approve(prompt.userCode),
       revoke: async () => {},
     },
@@ -329,7 +350,7 @@ export async function approveLink(admin: AdminBrowser, prompt: LinkPrompt) {
 }
 
 /**
- * The admin's own notepad over the same vault, syncing with the fake PDS,
+ * The admin's own notepad over the same vault, syncing with the fake host,
  * so a test can write passkey-signed notes for a device to read, and read
  * back what the device wrote. Call `lock()` when done.
  */
@@ -343,7 +364,7 @@ export async function openAdminVault(
       runtime = synchronizedRuntime(
         session,
         async () =>
-          new AuthVaultTransport(admin.note.browserRpc, { key, did, ...state }),
+          new VaultTransport(admin.note.browserRpc, { key, did, ...state }),
       );
       return runtime;
     },
@@ -357,7 +378,7 @@ export async function openAdminVault(
  * republishes the vault's notes under it, so each linked device loses its
  * slot: its next open throws `AccessRemovedError` and a running one locks
  * on its next sync. A real removal also re-keys the vault and revokes the
- * device's tokens; call `flowId.revokeAll()` for the second.
+ * device's tokens; call `note.revokeAll()` for the second.
  */
 export async function dropDevices(admin: AdminBrowser): Promise<void> {
   const current = admin.note.record();
@@ -367,7 +388,7 @@ export async function dropDevices(admin: AdminBrowser): Promise<void> {
     did,
     current.value,
   );
-  const reader = new AuthVaultTransport(admin.note.browserRpc, {
+  const reader = new VaultTransport(admin.note.browserRpc, {
     key: admin.key,
     did,
     ...admin.state,
@@ -381,14 +402,14 @@ export async function dropDevices(admin: AdminBrowser): Promise<void> {
     {
       kind: "change",
       sequence: nextSequence(metadata, null),
-      recipients: recipientsOf(metadata).filter(
+      recipients: metadata.recipients.filter(
         (recipient) => recipient.role === "admin",
       ),
       signer: admin.admin,
     },
     "created",
   );
-  const writer = new AuthVaultTransport(admin.note.browserRpc, {
+  const writer = new VaultTransport(admin.note.browserRpc, {
     key: admin.key,
     did,
     ...state,

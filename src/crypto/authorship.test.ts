@@ -4,7 +4,7 @@ import {
   passkeyAdmin,
   seedSigningKey,
   type VaultRecipient,
-} from "./access-v3.ts";
+} from "./access.ts";
 import {
   type EntrySigner,
   entrySigner,

@@ -3,13 +3,11 @@ import Dexie from "dexie";
 import { IDBKeyRange, indexedDB } from "fake-indexeddb";
 import {
   encryptedHeader,
-  legacyHeader,
   passkeyVault,
   signedVault,
 } from "../../tests/unlock-fixture.ts";
-import { createAccessRecipient } from "../crypto/access-v2.ts";
-import { createSeedRecipient } from "../crypto/access-v3.ts";
-import type { VaultRecordV2 } from "../sync/vault-transport.ts";
+import { createSeedRecipient } from "../crypto/access.ts";
+import type { VaultRecord } from "../sync/vault-transport.ts";
 import { VaultDatabase } from "../vault/storage.ts";
 import { localRuntime } from "./local-runtime.ts";
 import type { NoteRuntime } from "./runtime.ts";
@@ -28,24 +26,18 @@ const did = "did:plc:authorship-unlock";
 const prf = () => new Uint8Array(32).fill(7);
 
 function passkeyPort(
-  header: VaultRecordV2,
+  header: VaultRecord,
   checkpoint: CheckpointPolicy | null,
 ): UnlockPort {
   return {
-    current: () => ({
-      userId: "u",
-      did,
-      credentialId: "connected",
-      sessionVersion: 1,
-    }),
+    current: () => ({ did, sessionVersion: 1 }),
     checkpoint: async () => checkpoint,
     saveCheckpoint: async () => {},
-    resolve: async () => ({ did, active: true, authorized: true }),
     readHeader: async () => ({ header, cid: "cid" }),
     publish: async () => {
       throw new Error("This test publishes nothing");
     },
-    evaluatePrf: async () => prf(),
+    evaluatePrf: async () => ({ credentialId: "connected", prf: prf() }),
     runtime: (session) => localRuntime(session),
   };
 }
@@ -76,26 +68,6 @@ test("a passkey unlock of a signed vault signs its writes as the admin", async (
   await forget(state.vault);
 });
 
-test("a passkey unlock of an unsigned vault signs nothing and runs nothing", async () => {
-  const key = new Uint8Array(32).fill(9);
-  const vault = crypto.randomUUID();
-  const header = await legacyHeader(
-    key,
-    {
-      vault,
-      epoch: 1,
-      recipients: [await createAccessRecipient(prf(), "connected", did)],
-    },
-    did,
-  );
-  const { runtime } = await unlockVault(passkeyPort(header, null), {}, false);
-  expect(await writeAndRead(runtime, "Legacy.mdx")).toEqual({
-    runs: false,
-    author: "Not signed",
-  });
-  await forget(vault);
-});
-
 test("a linked device signs as a writer, so its MDX waits for Run in the passkey's browser", async () => {
   const key = new Uint8Array(32).fill(9);
   const { admin, state } = await passkeyVault(key, did, prf(), "connected");
@@ -112,14 +84,12 @@ test("a linked device signs as a writer, so its MDX waits for Run in the passkey
   const header = await encryptedHeader(key, enrolled, did);
   const port: SeedUnlockPort = {
     current: () => ({
-      userId: "u",
       did,
       recipientId: device.id,
       sessionVersion: 1,
     }),
     checkpoint: async () => linkedCheckpoint(enrolled),
     saveCheckpoint: async () => {},
-    resolve: async () => ({ did, active: true, authorized: true }),
     readHeader: async () => ({ header, cid: "cid" }),
     runtime: (session) => localRuntime(session),
   };

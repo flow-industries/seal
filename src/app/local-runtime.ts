@@ -15,7 +15,7 @@ import {
   WRITING_PREFERENCES_PATH,
   type WritingPreferences,
 } from "../writing/preferences.ts";
-import type { Endorse, NoteRuntime, NoteView } from "./runtime.ts";
+import type { Endorse, KeptBeside, NoteRuntime, NoteView } from "./runtime.ts";
 
 function zip(files: readonly PortableFile[]): Blob {
   const tree: Record<string, Uint8Array> = Object.create(null);
@@ -224,14 +224,17 @@ export function localRuntime(session: VaultSession) {
       check();
       return result;
     },
-    restore: (id: string, endorsed?: string) =>
-      session.restore(id, endorsed).then(() => {}),
+    restore: (id: string, endorsed?: string, inPlace?: boolean) =>
+      session.restore(id, endorsed, inPlace),
     permanentRemove: (id) => session.permanentRemove(id),
-    async save(note: NoteView, provenance?: Provenance) {
+    async save(
+      note: NoteView,
+      provenance?: Provenance,
+    ): Promise<KeptBeside | undefined> {
       check();
       if (isInternalWritingPath(note.path))
         throw new Error("This path is reserved for vault preferences.");
-      await session.saveNote(
+      const { kept } = await session.saveNote(
         note.id,
         note.path,
         note.source,
@@ -240,7 +243,17 @@ export function localRuntime(session: VaultSession) {
           ? { revision: note.revision, digest: note.digest }
           : undefined,
       );
-      check();
+      // Once a copy is written, a lock that followed must not fail the save: a retry would write a second copy.
+      if (!kept) {
+        check();
+        return undefined;
+      }
+      const { removed, earlier, ...copy } = kept;
+      return {
+        copy: { ...copy, source: note.source, kind: note.kind },
+        removed,
+        earlier,
+      };
     },
     async writerToEndorse(
       note: Pick<NoteView, "path"> & { id?: string },
@@ -391,12 +404,6 @@ export function localRuntime(session: VaultSession) {
       return results
         .filter((note) => !isInternalWritingPath(note.path))
         .map((note) => ({ id: note.id, line: note.line }));
-    },
-    async recovery() {
-      check();
-      const file = await session.createRecoveryFile();
-      check();
-      return new Blob([JSON.stringify(file)], { type: "application/json" });
     },
     lock() {
       locked = true;

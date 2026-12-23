@@ -1,20 +1,10 @@
-import {
-  authorizeNoteDevice,
-  createNoteDeviceTransport,
-  type NoteDeviceCredentialStore,
-  type NoteDeviceFetch,
-  type NoteDeviceKind,
-  type NoteDeviceRequest,
-  NoteTransportError,
-  pollNoteDeviceToken,
-} from "@flow-industries/id";
 import sodium from "libsodium-wrappers-sumo";
-import { z } from "zod";
-import type {
-  NoteView,
-  StrandedEdits,
-  SyncListener,
-  SyncReport,
+import {
+  type NoteView,
+  type StrandedEdits,
+  type SyncListener,
+  type SyncReport,
+  VaultMissingError,
 } from "../app/runtime.ts";
 import { synchronizedRuntime } from "../app/synchronized-runtime.ts";
 import {
@@ -29,7 +19,7 @@ import {
   openWithSeed,
   pinnedAccessSchema,
   seedSigningKey,
-} from "../crypto/access-v3.ts";
+} from "../crypto/access.ts";
 import type { EntryRunner } from "../crypto/authorship.ts";
 import {
   createLinkSecret,
@@ -41,17 +31,36 @@ import {
   verifyLinkHandoff,
 } from "../crypto/link.ts";
 import {
-  AuthVaultTransport,
+  authorizeDevice,
+  type DeviceClientOptions,
+  deviceVaultRpc,
+  interrupted,
+  pollDeviceTokens,
+  revokeOwnDevice,
+  wait,
+} from "../note/device.ts";
+import { bareOrigin, type PdsOptions } from "../note/pds.ts";
+import {
+  type DeviceAuthorization,
+  type DeviceCredentialStore,
+  type DeviceKind,
+  type DeviceRequest,
+  NOTE_HOST,
+  NoteError,
+} from "../note/types.ts";
+import {
   readVerifiedVaultRoot,
-  type VaultRecordV2,
-  vaultRecordSchema,
+  type VaultReader,
+  type VaultRecord,
+  VaultTransport,
 } from "../sync/vault-transport.ts";
-import type {
-  AssetSummary,
-  MoveOptions,
-  RevisionBase,
-  TrustLoss,
-  VaultSession,
+import {
+  type AssetSummary,
+  ChangedElsewhereError,
+  type MoveOptions,
+  type RevisionBase,
+  type TrustLoss,
+  type VaultSession,
 } from "../vault/session.ts";
 import {
   deleteVaultDatabase,
@@ -75,14 +84,19 @@ export interface DeviceCheckpointStore {
   read(): Promise<DeviceCheckpoint | null>;
   write(checkpoint: DeviceCheckpoint): Promise<void>;
 }
-export interface DeviceOptions {
-  /** Flow ID's origin, e.g. `https://id.flow.industries`. */
-  host: string;
-  credentials: NoteDeviceCredentialStore;
-  checkpoints: DeviceCheckpointStore;
-  fetch?: NoteDeviceFetch;
+export interface DeviceOptions extends PdsOptions {
   /**
-   * Flow ID refused the device token, the vault dropped this device, or a
+   * NOTE's origin: its server links this device and saves for it, and its
+   * link page approves it. `https://note.flow.talk` unless set. It must be
+   * `https:`, or `http:` on `localhost`, `127.0.0.1` or `[::1]`, with no
+   * credentials, path, query or fragment; anything else is refused with
+   * `INVALID_NOTE_HOST` before any request.
+   */
+  host?: string;
+  credentials: DeviceCredentialStore;
+  checkpoints: DeviceCheckpointStore;
+  /**
+   * NOTE refused the device token, the vault dropped this device, or a
    * link couldn't be verified: wipe its tokens, and its seed unless it will
    * link again. Keep the checkpoint, so a relinked seed can't be walked back
    * to an older statement. The person should also remove the device from
@@ -97,17 +111,16 @@ export interface DeviceOptions {
 }
 /** What the device shows while the user approves it in a browser. */
 export interface LinkPrompt {
-  /** Flow ID's user code, as `XXXX-XXXX`. */
+  /** The code naming this request, as `XXXX-XXXX`. */
   userCode: string;
   /**
-   * NOTE's link page for this request, `<noteOrigin>/link?code=<userCode>`,
-   * built on this device. Flow ID's own verification address is never passed
-   * on, so it can't send the person to a page or a request of its choosing.
+   * NOTE's link page for this request, `<host>/link?code=<userCode>`,
+   * built on this device rather than taken from an answer.
    */
   linkPage: string;
   /**
    * The device secret the user types on the link page. Show it, never send
-   * it anywhere: Flow ID holds only a slow hash of it, so it can't vouch for
+   * it anywhere: NOTE's server holds only a slow hash of it, so it can't vouch for
    * keys or a vault of its own choosing.
    */
   pairingCode: string;
@@ -115,18 +128,10 @@ export interface LinkPrompt {
 }
 export interface LinkOptions extends DeviceOptions {
   label: string;
-  kind?: NoteDeviceKind;
+  kind?: DeviceKind;
   onPrompt(prompt: LinkPrompt): void;
-  /**
-   * The NOTE origin whose link page approves this device;
-   * `https://note.flow.talk` unless set. It must be `https:`, or `http:` on
-   * `localhost`, `127.0.0.1` or `[::1]`, with no credentials, path, query or
-   * fragment; anything else is refused with `INVALID_NOTE_ORIGIN` before
-   * Flow ID hears of the device.
-   */
-  noteOrigin?: string;
   signal?: AbortSignal;
-  /** How long to wait for the approving tab's change once Flow ID has issued the token; at most `PUBLISH_WAIT_MS`. */
+  /** How long to wait for the approving tab's change once NOTE has issued the token; at most `PUBLISH_WAIT_MS`. */
   publishTimeoutMs?: number;
 }
 /** A note as `DeviceVault.read` returned it, or a new one; an existing note's `revision` and `digest` name the revision the person edited. */
@@ -139,14 +144,18 @@ export type DeviceNote = Pick<
  * unless its `revision` and `digest` name the stored revision itself, and
  * also when a sync lands mid-write, even one that changed another note: read
  * again and retry. Without it, a base this device can place on an older
- * revision is an edit of that revision, and the write replaces whatever
- * landed since, such as another device's edit a sync brought in after the
- * caller read.
+ * revision is an edit of that revision: a note's typed text is kept beside
+ * another writer's newer text (`SavedDeviceNote.kept`), and an attachment's
+ * bytes replace whatever landed since.
  */
 export interface WriteOptions extends MoveOptions {
   current?: boolean;
 }
 
+/** The revision a save's content now has; `kept` is the new note it went to when another writer had changed the one it was typed on. */
+export interface SavedDeviceNote extends RevisionBase {
+  kept?: DeviceNote;
+}
 /** An attachment as `DeviceVault.listAttachments` lists it: everything but its bytes. */
 export type DeviceAttachment = AssetSummary;
 /** An attachment to save; an existing one's `revision` and `digest` name the revision the device's copy came from. */
@@ -174,14 +183,14 @@ export interface DeviceVault {
    * and resolves with the revision the saved content now has: pass it as the
    * next save's `revision` and `digest`, with no `read` in between. A new
    * `id` creates the note and a new `path` moves it; a save that changes
-   * nothing writes nothing. A move of an older view the person didn't edit
-   * keeps the newer text and only renames, so it resolves with that older
-   * revision: read the note again to see the text it kept. An edited save of
-   * an older view replaces the newer text, unless `options.current` refuses
-   * it. An existing note saved without a revision this device can place
-   * throws `NoteChangedError`.
+   * nothing writes nothing. When another writer changed the note's text
+   * after that revision, the note keeps their change and the typed text is
+   * kept beside it as a new note, `kept`, to go on editing in. An existing
+   * note saved without a revision this device can place throws
+   * `NoteChangedError`, and so does a move, without typed text, of a view
+   * another writer replaced.
    */
-  saveNote(note: DeviceNote, options?: WriteOptions): Promise<RevisionBase>;
+  saveNote(note: DeviceNote, options?: WriteOptions): Promise<SavedDeviceNote>;
   /** Every attachment outside the trash, without its bytes. */
   listAttachments(): Promise<DeviceAttachment[]>;
   /** An attachment's bytes, as a copy the caller may zero. */
@@ -218,24 +227,33 @@ export interface DeviceVault {
    * Writes sync on their own; this syncs now. When a sync is already
    * running, it also waits for one more run after it, so the run it reports
    * holds every save that resolved before the call. Unless something stays
-   * queued, such as a run the PDS refused (the status listener then hears
-   * something other than `SYNCED`), those saves are on the PDS when it
-   * resolves. `read` says whether the run read the vault from the PDS:
+   * queued, such as a run the account's host refused (the status listener then hears
+   * something other than `SYNCED`), those saves are on that host when it
+   * resolves. `read` says whether the run read the vault from the host:
    * until one has, what `read()` returns may be only this device's local
    * copy.
    */
   sync(): Promise<SyncReport>;
   /** `SYNC_LOCKED` means the device lost access and the keys are gone: open it again to learn why. */
   subscribe(listener: SyncListener): () => void;
+  /** The host's own words for the refusal the last save met, when it gave any. */
+  refusalDetail(): string | undefined;
+  /** `SyncReport.unreadable` as of the last sync, this vault's own syncs included. */
+  unreadable(): number;
   subscribeChanges(listener: () => void): () => void;
   /** Hears about every write that left another admin's code unsigned, or its links stale. */
   subscribeTrustLoss(listener: (loss: TrustLoss) => void): () => void;
-  /** Edits a rotation left in the earlier epoch's local database; `download` is refused once `stop()` began, like every other operation. */
+  /**
+   * Edits a re-key left in an earlier epoch's local database. Every open
+   * reports them until `discard()`, so call it once their text is safe
+   * elsewhere, and saved. Both calls are refused once `stop()` began, like
+   * every other operation.
+   */
   stranded?: StrandedEdits;
   /**
    * Refuses new operations, lets those already running finish, then wipes
    * the vault and signing keys and stops syncing. Resolves once nothing
-   * touches the local database or the PDS any more, so `deleteDeviceStorage`
+   * touches the local database or the network any more, so `deleteDeviceStorage`
    * may follow. It never uploads anything itself: writes not yet synced
    * wait in the local database for the next open, so call `sync()` first to
    * send them.
@@ -245,7 +263,7 @@ export interface DeviceVault {
 /**
  * Deletes every local database this seed's vault sessions wrote, in every
  * epoch, with any edits not yet synced. Call it after `await vault.stop()`
- * when the device is unlinked; it never touches the PDS or another seed's databases,
+ * when the device is unlinked; it never touches the network or another seed's databases,
  * which `openDeviceVault` names by each seed's recipient id.
  */
 export async function deleteDeviceStorage(
@@ -277,37 +295,32 @@ export class NoteChangedError extends Error {
     super("This note changed. Read it again.");
   }
 }
-const NOTE_ORIGIN = "https://note.flow.talk";
-const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
-export const INVALID_NOTE_ORIGIN =
+export const INVALID_NOTE_HOST =
   "NOTE's address must be an https origin, or http on this machine.";
-/** `noteOrigin` as `LinkOptions.noteOrigin` requires it, or `INVALID_NOTE_ORIGIN`. */
-function linkOrigin(noteOrigin: string): string {
-  let url: URL;
-  try {
-    url = new URL(noteOrigin);
-  } catch {
-    throw new Error(INVALID_NOTE_ORIGIN);
-  }
-  const scheme =
-    url.protocol === "https:" ||
-    (url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname));
-  if (
-    !scheme ||
-    url.username ||
-    url.password ||
-    url.pathname !== "/" ||
-    url.search ||
-    url.hash
-  )
-    throw new Error(INVALID_NOTE_ORIGIN);
-  return url.origin;
+/** Where this device's requests go, with its host checked. */
+function clientOf({
+  host = NOTE_HOST,
+  fetch,
+  plcUrl,
+}: Pick<DeviceOptions, "host" | "fetch" | "plcUrl">): DeviceClientOptions {
+  const origin = bareOrigin(host, true);
+  if (!origin) throw new Error(INVALID_NOTE_HOST);
+  return { host: origin, fetch, plcUrl };
+}
+/**
+ * Unlinks this device at NOTE's server, so its tokens stop at once. Its
+ * entry stays in the notepad's access list until someone removes it there.
+ */
+export async function unlinkDevice(
+  options: Pick<DeviceOptions, "host" | "fetch" | "plcUrl" | "credentials">,
+): Promise<void> {
+  await revokeOwnDevice(clientOf(options), options.credentials);
 }
 export const LINK_UNVERIFIED =
   "This device's link couldn't be verified. Link it again.";
 /**
- * How long a link may take, on this device's own clock: Flow ID's code
- * lifetime, and never longer whatever Flow ID answers. The secret has only
+ * How long a link may take, on this device's own clock: the server's code
+ * lifetime, and never longer whatever NOTE's server answers. The secret has only
  * about 2^40 values, so its commitment resists a search only for so long.
  */
 export const LINK_WINDOW_MS = 10 * 60_000;
@@ -334,51 +347,12 @@ export function createDeviceSeed(): Uint8Array {
   return crypto.getRandomValues(new Uint8Array(32));
 }
 
-const savedRecord = z
-  .object({
-    uri: z.string(),
-    cid: z.string().min(1).max(512),
-    value: vaultRecordSchema,
-  })
-  .strict();
-const missing = z.object({ code: z.literal("NOTE_NOT_FOUND") });
 async function readRecord(
-  rpc: Pick<ReturnType<typeof createNoteDeviceTransport>, "records">,
-  did: string,
+  rpc: VaultReader,
   signal?: AbortSignal,
-): Promise<{ header: VaultRecordV2; cid: string } | null> {
-  try {
-    const saved = savedRecord.parse(
-      await rpc.records(
-        {
-          method: "read",
-          collection: "industries.flow.note.vault",
-          rkey: "vault",
-        },
-        signal,
-      ),
-    );
-    if (saved.uri !== `at://${did}/industries.flow.note.vault/vault`)
-      throw new Error("Vault identity mismatch");
-    return { header: saved.value, cid: saved.cid };
-  } catch (error) {
-    if (missing.safeParse(error).success) return null;
-    throw error;
-  }
-}
-function wait(ms: number, signal?: AbortSignal) {
-  return new Promise<void>((resolve, reject) => {
-    signal?.throwIfAborted();
-    const abort = () => {
-      clearTimeout(timer);
-      reject(signal?.reason);
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", abort);
-      resolve();
-    }, ms);
-    signal?.addEventListener("abort", abort, { once: true });
-  });
+): Promise<{ header: VaultRecord; cid: string } | null> {
+  const stored = await rpc.read(signal);
+  return stored && { header: stored.value, cid: stored.cid };
 }
 
 /**
@@ -387,7 +361,7 @@ function wait(ms: number, signal?: AbortSignal) {
  * lists this device without a valid handoff is refused, never trusted.
  */
 export async function handedCheckpoint(
-  record: { header: VaultRecordV2 },
+  record: { header: VaultRecord },
   seed: Uint8Array,
   did: string,
   secret: string,
@@ -395,13 +369,11 @@ export async function handedCheckpoint(
   const own = await createSeedRecipient(seed, "device");
   let key: Uint8Array;
   try {
-    key = (
-      await openWithSeed(
-        { accessSalt: record.header.accessSalt, access: record.header.access },
-        seed,
-        did,
-      )
-    ).key;
+    key = await openWithSeed(
+      { accessSalt: record.header.accessSalt, access: record.header.access },
+      seed,
+      did,
+    );
   } catch {
     return null;
   }
@@ -411,11 +383,7 @@ export async function handedCheckpoint(
       did,
       record.header,
     );
-    if (
-      !("version" in metadata) ||
-      !metadata.link ||
-      !listsRecipient(metadata, own)
-    )
+    if (!metadata.link || !listsRecipient(metadata, own))
       throw new Error(LINK_UNVERIFIED);
     const context = { did, vault: manifest.vault, epoch: manifest.epoch };
     const candidate = {
@@ -436,7 +404,7 @@ export async function handedCheckpoint(
     const linker = metadata.recipients.find(
       (recipient) => recipient.id === metadata.statement.signer,
     );
-    if (!linker?.signPublicKey) throw new Error(LINK_UNVERIFIED);
+    if (!linker) throw new Error(LINK_UNVERIFIED);
     return {
       ...candidate,
       runners: [
@@ -448,18 +416,18 @@ export async function handedCheckpoint(
   }
 }
 
-/** What this device asks Flow ID to link: its public keys, the commitment to its secret, and its signature over both. */
+/** What this device asks NOTE's server to link: its public keys, the commitment to its secret, and its signature over both. */
 async function authorizeRequest(
   seed: Uint8Array,
-  kind: NoteDeviceKind,
+  kind: DeviceKind,
   label: string,
   secret: string,
-): Promise<NoteDeviceRequest> {
+): Promise<DeviceRequest> {
   const recipient = await createSeedRecipient(seed, kind, label);
   const keys = {
     kind,
     boxPublicKey: recipient.boxPublicKey,
-    signPublicKey: recipient.signPublicKey ?? "",
+    signPublicKey: recipient.signPublicKey,
   };
   const commitment = await linkCommitment(secret, { ...keys, label });
   const signingKey = await seedSigningKey(seed);
@@ -483,35 +451,31 @@ async function authorizeRequest(
 
 /**
  * Polls for the device's tokens until `deadline` on this device's clock,
- * however long Flow ID says its code lasts, and refuses tokens that arrive
+ * however long the server says its code lasts, and refuses tokens that arrive
  * after it, as they can through a `fetch` that ignores the abort.
  */
 async function tokensBy(
   deadline: number,
   elapsed: () => number,
-  authorization: Awaited<ReturnType<typeof authorizeNoteDevice>>,
-  options: LinkOptions,
+  authorization: DeviceAuthorization,
+  client: DeviceClientOptions,
+  signal?: AbortSignal,
 ) {
   const window = abortAt(deadline, elapsed);
-  let tokens: Awaited<ReturnType<typeof pollNoteDeviceToken>>;
+  let tokens: Awaited<ReturnType<typeof pollDeviceTokens>>;
   try {
-    tokens = await pollNoteDeviceToken(
-      options.host,
+    tokens = await pollDeviceTokens(
+      client,
       {
         ...authorization,
         expiresIn: Math.max(0, deadline - elapsed()) / 1000,
       },
-      {
-        ...(options.fetch && { fetch: options.fetch }),
-        signal: options.signal
-          ? AbortSignal.any([options.signal, window])
-          : window,
-      },
+      signal ? AbortSignal.any([signal, window]) : window,
     );
   } catch (error) {
     if (
-      (window.aborted && !options.signal?.aborted) ||
-      (error instanceof NoteTransportError && error.code === "EXPIRED_TOKEN")
+      (window.aborted && !signal?.aborted) ||
+      (error instanceof NoteError && error.code === "EXPIRED_TOKEN")
     )
       throw new Error(LINK_EXPIRED);
     throw error;
@@ -521,18 +485,17 @@ async function tokensBy(
 }
 
 /**
- * Links this device to the account the user approves it from: asks Flow ID
+ * Links this device to the account the user approves it from: asks NOTE
  * for a code, shows the user a fresh secret to type in the approving tab,
  * waits for the approval, then accepts only the pin that tab sealed under
  * that secret to this seed. Saves the device's credentials and checkpoint.
- * A user code outside Flow ID's user-code alphabet is refused with
+ * A user code outside the user-code alphabet is refused with
  * `LINK_UNVERIFIED` before the secret is shown, since it could be a secret
- * Flow ID committed its own keys to. The link page is built here from
- * `noteOrigin` and the user code; Flow ID's verification address is ignored.
- * The whole link runs on this device's clock: a code Flow ID says lasts
+ * the server committed its own keys to.
+ * The whole link runs on this device's clock: a code the server says lasts
  * longer than `LINK_WINDOW_MS` is refused before the secret is shown, and no
  * token or handoff is taken once that window (plus up to `PUBLISH_WAIT_MS`
- * for the handoff) has passed, however long a read Flow ID holds open: each
+ * for the handoff) has passed, however long a read is held open: each
  * read is aborted at the deadline, and whatever arrives is checked against
  * it again before it is kept.
  */
@@ -540,27 +503,26 @@ export async function linkDevice(
   seed: Uint8Array,
   options: LinkOptions,
 ): Promise<DeviceCheckpoint> {
-  const noteOrigin = linkOrigin(options.noteOrigin ?? NOTE_ORIGIN);
+  const client = clientOf(options);
   const elapsed = stopwatch();
   const secret = createLinkSecret();
-  const transportOptions = options.fetch ? { fetch: options.fetch } : {};
-  const authorization = await authorizeNoteDevice(
-    options.host,
+  const authorization = await authorizeDevice(
+    client,
     await authorizeRequest(
       seed,
       options.kind ?? "device",
       options.label.trim(),
       secret,
     ),
-    { ...transportOptions, signal: options.signal },
+    options.signal,
   );
   if (authorization.expiresIn * 1000 > LINK_WINDOW_MS)
     throw new Error(LINK_EXPIRED);
-  // Flow ID picks the user code; one outside the user-code alphabet could be a secret it committed its own keys to, waiting to be typed.
+  // The server picks the user code; one outside the user-code alphabet could be a secret it committed its own keys to, waiting to be typed.
   const code = normalizeUserCode(authorization.userCode);
   if (!code) throw new Error(LINK_UNVERIFIED);
   const userCode = `${code.slice(0, 4)}-${code.slice(4)}`;
-  const linkPage = new URL("/link", noteOrigin);
+  const linkPage = new URL("/link", client.host);
   linkPage.searchParams.set("code", userCode);
   options.onPrompt({
     userCode,
@@ -572,14 +534,11 @@ export async function linkDevice(
     LINK_WINDOW_MS,
     elapsed,
     authorization,
-    options,
+    client,
+    options.signal,
   );
   await options.credentials.write(credentials);
-  const rpc = createNoteDeviceTransport(
-    options.host,
-    options.credentials,
-    transportOptions,
-  );
+  const rpc = deviceVaultRpc(client, credentials.did, options.credentials);
   const deadline =
     Math.min(elapsed(), LINK_WINDOW_MS) +
     Math.min(options.publishTimeoutMs ?? PUBLISH_WAIT_MS, PUBLISH_WAIT_MS);
@@ -590,15 +549,15 @@ export async function linkDevice(
   try {
     for (;;) {
       if (elapsed() >= deadline) throw new Error(LINK_UNVERIFIED);
-      const record = await readRecord(rpc, credentials.did, signal);
-      if (!record) throw new Error("Existing vault key unavailable");
-      const checkpoint = await handedCheckpoint(
-        record,
-        seed,
-        credentials.did,
-        secret,
-      );
-      // A read Flow ID held open past the deadline may carry a handoff it only now could seal.
+      const record = await readRecord(rpc, signal).catch((error) => {
+        if (interrupted(error)) return undefined;
+        throw error;
+      });
+      if (record === null) throw new VaultMissingError(false);
+      const checkpoint =
+        record &&
+        (await handedCheckpoint(record, seed, credentials.did, secret));
+      // A read held open past the deadline may carry a handoff it only now could seal.
       if (elapsed() >= deadline) throw new Error(LINK_UNVERIFIED);
       if (checkpoint) {
         await options.checkpoints.write(checkpoint);
@@ -624,7 +583,7 @@ export async function linkDevice(
 
 /**
  * Opens the vault this device was linked to, verified against its saved pin,
- * as a local session that syncs over Flow ID's device token. A newer
+ * as a local session that reads from the account's host and saves through NOTE. A newer
  * statement the pin trusts moves the saved checkpoint forward. The local
  * database is IndexedDB, which Node needs installed (e.g. `fake-indexeddb`).
  */
@@ -634,17 +593,15 @@ export async function openDeviceVault(
 ): Promise<DeviceVault> {
   const credentials = await options.credentials.read();
   if (!credentials) throw new Error("This device isn't linked");
-  const rpc = createNoteDeviceTransport(
-    options.host,
+  const rpc = deviceVaultRpc(
+    clientOf(options),
+    credentials.did,
     options.credentials,
-    options.fetch ? { fetch: options.fetch } : {},
   );
   const own = await createSeedRecipient(seed, "device");
   const runners = (await options.checkpoints.read())?.runners ?? [];
   // The pin moves with newer statements; who may run MDX here stays the passkey that linked it.
   const save = async (value: Checkpoint) => {
-    if (!value.pinned)
-      throw new Error("Vault access isn't pinned on this device");
     await options.checkpoints.write({
       vault: value.vault,
       epoch: value.epoch,
@@ -656,26 +613,20 @@ export async function openDeviceVault(
   let opened: FencedVault | undefined;
   const port: SeedUnlockPort = {
     current: () => ({
-      userId: credentials.userId,
       did: credentials.did,
       recipientId: own.id,
       sessionVersion: 0,
     }),
     checkpoint: () => options.checkpoints.read(),
     saveCheckpoint: save,
-    resolve: async () => ({
-      did: credentials.did,
-      active: true,
-      authorized: true,
-    }),
-    readHeader: () => readRecord(rpc, credentials.did),
+    readHeader: () => readRecord(rpc),
     forget: async (reason) => {
       await options.onRemoved?.(reason);
     },
     runners,
     storage: await deviceStorage(seed, options),
     runtime(session, key, state) {
-      const transport = new AuthVaultTransport(rpc, {
+      const transport = new VaultTransport(rpc, {
         key,
         did: credentials.did,
         ...state,
@@ -698,7 +649,11 @@ export async function openDeviceVault(
   if (!stranded) return vault;
   // The earlier epoch's database is opened on demand, so after `stop()` and `deleteDeviceStorage` a read would create it again.
   const download = () => tracked(() => stranded.download());
-  return { ...vault, stranded: { count: stranded.count, download } };
+  const discard = () => tracked(() => stranded.discard());
+  return {
+    ...vault,
+    stranded: { count: stranded.count, download, discard },
+  };
 }
 
 const baseOf = (
@@ -710,7 +665,10 @@ async function swapped<T>(current: boolean, write: () => Promise<T>) {
   try {
     return await write();
   } catch (error) {
-    if (current && error instanceof StaleWriteError)
+    if (
+      error instanceof ChangedElsewhereError ||
+      (current && error instanceof StaleWriteError)
+    )
       throw new NoteChangedError();
     throw error;
   }
@@ -724,7 +682,7 @@ interface FencedVault {
 function sessionVault(
   session: VaultSession,
   runtime: ReturnType<typeof synchronizedRuntime>,
-  transport: AuthVaultTransport,
+  transport: VaultTransport,
 ): FencedVault {
   let stopped = false;
   let stopping: Promise<void> | undefined;
@@ -755,11 +713,18 @@ function sessionVault(
         const base = baseOf(note, options);
         if (!(await session.places(note.id, base)))
           throw new NoteChangedError();
-        return swapped(!!base?.current, () =>
+        const { kept, ...saved } = await swapped(!!base?.current, () =>
           session.saveNote(note.id, note.path, note.source, undefined, base, {
             repairLinks: options.repairLinks,
           }),
         );
+        if (!kept) return { revision: saved.revision, digest: saved.digest };
+        const { id, path, revision, digest } = kept;
+        return {
+          revision,
+          digest,
+          kept: { id, path, source: note.source, revision, digest },
+        };
       }),
     listAttachments: () => tracked(() => session.listAssets()),
     readAttachment: (id) => tracked(() => session.openAsset(id)),
@@ -787,6 +752,8 @@ function sessionVault(
     compose: (request) => tracked(() => runtime.compose(request)),
     sync: () => runtime.sync(),
     subscribe: (listener) => runtime.subscribe(listener),
+    refusalDetail: () => runtime.refusalDetail(),
+    unreadable: () => runtime.unreadable(),
     subscribeChanges: (listener) => runtime.subscribeChanges(listener),
     subscribeTrustLoss: (listener) => runtime.subscribeTrustLoss(listener),
     stop() {

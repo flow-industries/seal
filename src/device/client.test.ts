@@ -7,24 +7,26 @@ import {
   spyOn,
   test,
 } from "bun:test";
-import type {
-  NoteDeviceCredentialStore,
-  NoteDeviceCredentials,
-} from "@flow-industries/id";
 import Dexie from "dexie";
 import { IDBKeyRange, indexedDB } from "fake-indexeddb";
 import sodium from "libsodium-wrappers-sumo";
 import {
   adminBrowser,
   did,
-  fakeFlowId,
+  fakeNote,
   host,
   memory,
+  TEST_PDS,
   uri,
 } from "../../tests/device-fixture.ts";
 import { noteEntry } from "../../tests/entry-fixture.ts";
 import { encryptedHeader, signedVault } from "../../tests/unlock-fixture.ts";
-import { AccessRemovedError } from "../app/runtime.ts";
+import {
+  AccessRemovedError,
+  SYNC_LOCKED,
+  SYNC_RECONNECT_REQUIRED,
+  VaultMissingError,
+} from "../app/runtime.ts";
 import {
   addVaultRecipient,
   linkedCheckpoint,
@@ -35,15 +37,10 @@ import {
   createSeedRecipient,
   nextSequence,
   passkeyAdmin,
-  recipientsOf,
   seedRecipientFromKeys,
   type VaultRecipient,
-} from "../crypto/access-v3.ts";
-import {
-  authorityOf,
-  type EntrySigner,
-  entrySigner,
-} from "../crypto/authorship.ts";
+} from "../crypto/access.ts";
+import { type EntrySigner, entrySigner } from "../crypto/authorship.ts";
 import { decrypt } from "../crypto/index.ts";
 import {
   linkCommitment,
@@ -51,15 +48,19 @@ import {
   sealLinkHandoff,
   typedPairingCode,
 } from "../crypto/link.ts";
+import type {
+  DeviceCredentialStore,
+  DeviceCredentials,
+} from "../note/types.ts";
 import { rekeySnapshot } from "../sync/rekey.ts";
 import type { SnapshotEntry } from "../sync/vault-snapshot.ts";
 import {
-  AuthVaultTransport,
   readVerifiedVaultRoot,
-  type VaultRecordV2,
+  type VaultRecord,
+  VaultTransport,
 } from "../sync/vault-transport.ts";
 import type { TrustLoss } from "../vault/session.ts";
-import { vaultDatabaseNames } from "../vault/storage.ts";
+import { VaultDatabase, vaultDatabaseNames } from "../vault/storage.ts";
 import {
   createDeviceSeed,
   type DeviceCheckpointStore,
@@ -67,7 +68,7 @@ import {
   type DeviceVault,
   deleteDeviceStorage,
   handedCheckpoint,
-  INVALID_NOTE_ORIGIN,
+  INVALID_NOTE_HOST,
   LINK_EXPIRED,
   LINK_UNVERIFIED,
   LINK_WINDOW_MS,
@@ -100,10 +101,10 @@ function prompted(linking: Promise<unknown>, onPrompt: Promise<LinkPrompt>) {
   ]);
 }
 /**
- * Runs the whole link: the device asks Flow ID for a code, the user looks it
+ * Runs the whole link: the device asks NOTE for a code, the user looks it
  * up in the browser and types the device's secret, and the browser approves.
  * `sealedWith` stands in for a handoff sealed under any secret but the one
- * the device showed, with a commitment to match: what Flow ID would have to
+ * the device showed, with a commitment to match: what the server would have to
  * forge to hand the device a vault of its own.
  */
 async function linked(
@@ -114,11 +115,10 @@ async function linked(
   } = {},
 ) {
   const { sealedWith, publishTimeoutMs } = options;
-  const note = fakeFlowId();
+  const note = fakeNote();
   const admin = await adminBrowser(note, options.admins);
   const seed = createDeviceSeed();
-  const credentials: NoteDeviceCredentialStore =
-    memory<NoteDeviceCredentials>();
+  const credentials: DeviceCredentialStore = memory<DeviceCredentials>();
   const checkpoints: DeviceCheckpointStore = memory();
   const removals: string[] = [];
   const onRemoved = async (reason: string) => {
@@ -142,39 +142,28 @@ async function linked(
   );
   const shown = await prompted(linking, promise);
   const pending = note.lookup(shown.userCode);
-  const keys = [
-    pending.boxPublicKey ?? "",
-    pending.signPublicKey ?? "",
-  ] as const;
+  const keys = [pending.boxPublicKey, pending.signPublicKey] as const;
   expect(shown.pairingCode).toMatch(
     /^[0-9A-HJKMNP-TV-Z]{4} [0-9A-HJKMNP-TV-Z]{4}$/,
   );
   const typed = typedPairingCode(shown.pairingCode);
-  await addVaultRecipient(
-    admin.port,
-    {
-      recipient: await seedRecipientFromKeys(
-        "device",
-        ...keys,
-        pending.label ?? "",
-      ),
-      link: {
-        secret: sealedWith ?? typed,
-        commitment: sealedWith
-          ? await linkCommitment(sealedWith, {
-              kind: "device",
-              label: pending.label ?? "",
-              boxPublicKey: keys[0],
-              signPublicKey: keys[1],
-            })
-          : (pending.commitment ?? ""),
-        approve: async () => note.approve(shown.userCode),
-        revoke: async () => {},
-      },
-      confirm: async () => {},
+  await addVaultRecipient(admin.port, {
+    recipient: await seedRecipientFromKeys("device", ...keys, pending.label),
+    link: {
+      secret: sealedWith ?? typed,
+      commitment: sealedWith
+        ? await linkCommitment(sealedWith, {
+            kind: "device",
+            label: pending.label,
+            boxPublicKey: keys[0],
+            signPublicKey: keys[1],
+          })
+        : pending.commitment,
+      approve: async () => note.approve(shown.userCode),
+      revoke: async () => {},
     },
-    { devices: true, passkeys: false },
-  );
+    confirm: async () => {},
+  });
   return {
     note,
     admin,
@@ -201,7 +190,7 @@ const deviceOptions = (w: Linked) => ({
   fetch: w.note.fetch,
 });
 const adminTransport = (w: Linked) =>
-  new AuthVaultTransport(w.note.browserRpc, {
+  new VaultTransport(w.note.browserRpc, {
     key: w.admin.key,
     did,
     ...w.admin.state,
@@ -223,7 +212,7 @@ async function published(w: Linked) {
   const snapshot = await transport.readSnapshot();
   transport.stop();
   if (!snapshot?.access) throw new Error("Missing snapshot");
-  const recipients = authorityOf(snapshot.access) ?? [];
+  const { recipients } = snapshot.access;
   const context = { did, vault: w.admin.state.vault };
   const decoder = new TextDecoder();
   return Promise.all(
@@ -256,7 +245,7 @@ describe("device client", () => {
     const w = await linked();
     const { note, admin, seed, typed, checkpoints, checkpoint, error } = w;
     expect(error).toBeNull();
-    // Flow ID got the keys, a commitment and a proof of the signing key; never the secret the user typed.
+    // The server got the keys, a commitment and a proof of the signing key; never the secret the user typed.
     const [request] = note.authorized;
     expect(Object.keys(request ?? {}).sort()).toEqual([
       "boxPublicKey",
@@ -343,25 +332,21 @@ describe("device client", () => {
       "device",
       "Phone",
     );
-    await addVaultRecipient(
-      admin.port,
-      {
-        recipient: second,
-        link: {
-          secret: "7K3M9QXZ",
-          commitment: await linkCommitment("7K3M9QXZ", {
-            kind: "device",
-            label: "Phone",
-            boxPublicKey: second.boxPublicKey,
-            signPublicKey: second.signPublicKey ?? "",
-          }),
-          approve: async () => crypto.randomUUID(),
-          revoke: async () => {},
-        },
-        confirm: async () => {},
+    await addVaultRecipient(admin.port, {
+      recipient: second,
+      link: {
+        secret: "7K3M9QXZ",
+        commitment: await linkCommitment("7K3M9QXZ", {
+          kind: "device",
+          label: "Phone",
+          boxPublicKey: second.boxPublicKey,
+          signPublicKey: second.signPublicKey ?? "",
+        }),
+        approve: async () => crypto.randomUUID(),
+        revoke: async () => {},
       },
-      { devices: true, passkeys: false },
-    );
+      confirm: async () => {},
+    });
     await vault.sync();
     expect(await checkpoints.read()).toMatchObject({
       pinned: { sequence: 3 },
@@ -394,7 +379,7 @@ describe("device client", () => {
     ).rejects.toThrow("isn't pinned");
   }, 30_000);
 
-  test("a device the vault dropped, or Flow ID revoked, gets a typed removal and keeps its pin", async () => {
+  test("a device the vault dropped, or the server unlinked, gets a typed removal and keeps its pin", async () => {
     const { note, admin, seed, credentials, checkpoints, removals, onRemoved } =
       await linked();
     const options = {
@@ -414,7 +399,7 @@ describe("device client", () => {
       3,
     );
     const current = note.record();
-    const writer = new AuthVaultTransport(note.browserRpc, {
+    const writer = new VaultTransport(note.browserRpc, {
       key: admin.key,
       did,
       ...dropped,
@@ -424,12 +409,61 @@ describe("device client", () => {
     await expect(openDeviceVault(seed, options)).rejects.toBeInstanceOf(
       AccessRemovedError,
     );
-    note.revokeAll();
-    await expect(openDeviceVault(seed, options)).rejects.toBeInstanceOf(
-      AccessRemovedError,
-    );
-    expect(removals).toEqual(["removed", "revoked"]);
+    expect(removals).toEqual(["removed"]);
     expect(await checkpoints.read()).toEqual(pinned);
+  }, 30_000);
+
+  test("a device unlinked at the server learns it from its next save, and from every open after that", async () => {
+    const w = await linked();
+    const options = { ...deviceOptions(w), onRemoved: w.onRemoved };
+    const pinned = await w.checkpoints.read();
+    const vault = await open(w.seed, options);
+    await vault.sync();
+    const statuses: string[] = [];
+    vault.subscribe((status) => {
+      statuses.push(status);
+    });
+    w.note.revokeAll();
+    await vault.saveNote({ id: "late", path: "Late.md", source: "late" });
+    await vault.sync();
+    expect(statuses).toContain(SYNC_LOCKED);
+    for (const _ of [1, 2])
+      await expect(openDeviceVault(w.seed, options)).rejects.toMatchObject({
+        reason: "token",
+      });
+    expect(w.removals).toEqual(["revoked", "revoked"]);
+    expect(await w.checkpoints.read()).toEqual(pinned);
+  }, 30_000);
+
+  test("a device whose notepad is gone from the host is told so and keeps what it holds", async () => {
+    const { note, seed, credentials, checkpoints } = await linked();
+    const pinned = await checkpoints.read();
+    const missing = async (url: string, init: RequestInit) =>
+      url.includes("com.atproto.repo.getRecord")
+        ? Response.json({ error: "RecordNotFound" }, { status: 400 })
+        : note.fetch(url, init);
+    await expect(
+      openDeviceVault(seed, { host, credentials, checkpoints, fetch: missing }),
+    ).rejects.toBeInstanceOf(VaultMissingError);
+    expect(await checkpoints.read()).toEqual(pinned);
+  }, 30_000);
+
+  test("while NOTE may not save for the account, a device reads, keeps its edits and says to reconnect", async () => {
+    const w = await linked();
+    const vault = await open(w.seed, deviceOptions(w));
+    await vault.sync();
+    w.note.setConnected(false);
+    const statuses: string[] = [];
+    vault.subscribe((status) => {
+      statuses.push(status);
+    });
+    await vault.saveNote({ id: "kept", path: "Kept.md", source: "# Kept" });
+    expect(await vault.sync()).toMatchObject({ read: true });
+    expect(statuses).toContain(SYNC_RECONNECT_REQUIRED);
+    expect(await published(w)).toEqual([]);
+    w.note.setConnected(true);
+    await vault.sync();
+    expect((await published(w)).map(({ name }) => name)).toEqual(["Kept.md"]);
   }, 30_000);
 });
 
@@ -523,6 +557,7 @@ describe("a device vault's writes follow the session's carry rules", () => {
       "listAttachments",
       "read",
       "readAttachment",
+      "refusalDetail",
       "remove",
       "rename",
       "saveAttachment",
@@ -532,6 +567,7 @@ describe("a device vault's writes follow the session's carry rules", () => {
       "subscribeChanges",
       "subscribeTrustLoss",
       "sync",
+      "unreadable",
     ]);
     expect((await view("A.mdx")).origin).toEqual({
       runs: true,
@@ -670,9 +706,25 @@ describe("a device vault's writes follow the session's carry rules", () => {
     // A flush of the view the device was shown, never edited, writes nothing either.
     await vault.saveNote(shown);
     expect(await row("a")).toMatchObject(newer);
-    await vault.saveNote({ ...shown, source: "# A, mine" });
-    expect(await row("a")).toMatchObject({
+    // A move asked for on that view isn't applied.
+    await expect(
+      vault.saveNote({ ...shown, path: "Sub/A.mdx" }),
+    ).rejects.toBeInstanceOf(NoteChangedError);
+    expect(await row("a")).toMatchObject({ ...newer, name: "A.mdx" });
+    // Typed on the view the other admin's edit replaced, it is kept beside their edit, signed as the device's typing.
+    const { kept } = await vault.saveNote({ ...shown, source: "# A, mine" });
+    if (!kept) throw new Error("The typing replaced the other admin's edit");
+    expect(kept.path).toMatch(/^A conflict [0-9a-f]{8}\.mdx$/u);
+    expect(await row("a")).toMatchObject(newer);
+    expect(await row(kept.id)).toMatchObject({
       text: "# A, mine",
+      signer: ids.device,
+    });
+    expect(
+      await vault.saveNote({ ...kept, source: "# A, mine, more" }),
+    ).not.toHaveProperty("kept");
+    expect(await row(kept.id)).toMatchObject({
+      text: "# A, mine, more",
       signer: ids.device,
     });
     expect(losses).toEqual([]);
@@ -767,41 +819,6 @@ describe("a device vault's writes follow the session's carry rules", () => {
       revision: "a-2",
       signer: ids.other,
     });
-  }, 30_000);
-
-  test("moving an older view it didn't edit only renames, keeping the newer text", async () => {
-    const { vault, losses, entry, replace, view, row, rows, owner } =
-      await carried();
-    const older = await view("Plain.md");
-    await replace(
-      await entry(
-        owner,
-        { id: "plain", name: "Plain.md", revisionCounter: 2 },
-        "# Plain, edited on the passkey",
-        "plain-2",
-      ),
-    );
-    await vault.sync();
-    const moved = await vault.saveNote({ ...older, path: "Sub/Plain.md" });
-    // The view the device holds is still the older one, so its next save is judged against that.
-    expect(moved).toEqual({
-      revision: older.revision ?? "",
-      digest: older.digest ?? "",
-    });
-    const plain = await row("plain");
-    expect(plain).toMatchObject({
-      name: "Plain.md",
-      text: "# Plain, edited on the passkey",
-    });
-    expect(plain?.revision).not.toBe("plain-2");
-    expect((await rows()).find((value) => value.name === "Sub")).toBeDefined();
-    expect((await view("Sub/Plain.md")).source).toBe(
-      "# Plain, edited on the passkey",
-    );
-    // Saving that older view again, unedited, writes nothing.
-    await vault.saveNote({ ...older, path: "Sub/Plain.md", ...moved });
-    expect((await row("plain"))?.revision).toBe(plain?.revision);
-    expect(losses).toEqual([]);
   }, 30_000);
 
   test("saves, lists, reads, moves and trashes attachments under the notes' rules", async () => {
@@ -976,49 +993,64 @@ describe("a device vault's writes follow the session's carry rules", () => {
 });
 
 /**
- * A Flow ID that answers `authorize` with `expiresIn` and then plays the
+ * A NOTE server that answers `authorize` with `expiresIn` and then plays the
  * rest through `token` and `records`, for the window tests. `records` serves
- * whatever vault it is handed, as a compromised Flow ID proxying the PDS can.
+ * whatever vault it is handed, as a compromised server in league with the
+ * account's host can.
  */
 function stalling(
   expiresIn: number,
   token: () => Response | Promise<Response>,
-  records: () => VaultRecordV2 | null | Promise<VaultRecordV2 | null> = () =>
-    null,
-  authorize: { userCode?: string; verificationUri?: string } = {},
+  records: () => VaultRecord | null | Promise<VaultRecord | null> = () => null,
+  userCode = "BCDF-GHJK",
 ) {
-  const userCode = authorize.userCode ?? "BCDF-GHJK";
   const authorized: Record<string, string>[] = [];
   const calls = { token: 0, records: 0 };
   async function fetch(url: string, init: RequestInit): Promise<Response> {
-    const path = new URL(url).pathname;
-    if (path === "/api/atproto/note/device/authorize") {
+    const { origin, pathname } = new URL(url);
+    if (pathname === "/api/devices/authorize") {
       authorized.push(JSON.parse(String(init.body)));
       return Response.json({
         deviceCode: "fndc_window",
         userCode,
-        verificationUri:
-          authorize.verificationUri ??
-          `https://note.example/link?code=${userCode}`,
+        verificationUri: "https://evil.example/link?code=MPZX-MWBM",
         interval: 1,
         expiresIn,
       });
     }
-    if (path === "/api/atproto/note/device/token") {
+    if (pathname === "/api/devices/token") {
       calls.token++;
       return token();
     }
-    if (path === "/api/atproto/note/records") {
+    if (pathname === "/api/devices/refresh") return issued();
+    if (
+      origin === TEST_PDS &&
+      pathname === "/xrpc/com.atproto.repo.getRecord"
+    ) {
       calls.records++;
       const value = await records();
       return value
         ? Response.json({ uri, cid: `cid-${calls.records}`, value })
-        : Response.json({ code: "NOTE_NOT_FOUND" }, { status: 404 });
+        : Response.json({ error: "RecordNotFound" }, { status: 400 });
     }
-    return Response.json({ code: "NOT_FOUND" }, { status: 404 });
+    return directory(url);
   }
   return { fetch, authorized, calls };
 }
+/** The account's public identity document, naming its host. */
+const directory = (url: string) =>
+  url === `https://plc.directory/${did}`
+    ? Response.json({
+        id: did,
+        service: [
+          {
+            id: "#atproto_pds",
+            type: "AtprotoPersonalDataServer",
+            serviceEndpoint: TEST_PDS,
+          },
+        ],
+      })
+    : Response.json({ code: "NOT_FOUND" }, { status: 404 });
 const pending = () =>
   Response.json({ code: "AUTHORIZATION_PENDING" }, { status: 400 });
 const issued = () =>
@@ -1027,25 +1059,24 @@ const issued = () =>
     refreshToken: "fndr_window",
     expiresIn: 900,
     deviceId: crypto.randomUUID(),
-    userId: "owner",
     did,
   });
-/** Runs a link against `flowId`, capturing its prompt and outcome instead of letting a rejection escape. */
+/** Runs a link against `server`, capturing its prompt and outcome instead of letting a rejection escape. */
 function attempt(
   seed: Uint8Array,
-  flowId: ReturnType<typeof stalling>,
+  server: ReturnType<typeof stalling>,
   publishTimeoutMs?: number,
 ) {
   const prompts: LinkPrompt[] = [];
   const removals: string[] = [];
-  const credentials = memory<NoteDeviceCredentials>();
+  const credentials = memory<DeviceCredentials>();
   const checkpoints: DeviceCheckpointStore = memory();
   const outcome = linkDevice(seed, {
     host,
     label: "Laptop",
     credentials,
     checkpoints,
-    fetch: flowId.fetch,
+    fetch: server.fetch,
     onPrompt: (prompt) => prompts.push(prompt),
     onRemoved: async (reason) => {
       removals.push(reason);
@@ -1057,23 +1088,17 @@ function attempt(
   );
   return { prompts, removals, credentials, checkpoints, outcome };
 }
-/** Runs a link to its prompt, then stops it there, with Flow ID answering `authorize` as told. */
-async function promptFor(
-  options: { verificationUri?: string; noteOrigin?: string } = {},
-) {
+/** Runs a link against `noteHost` to its prompt, then stops it there. */
+async function promptFor(noteHost: string) {
   const stop = new AbortController();
   const prompts: LinkPrompt[] = [];
-  const flowId = stalling(600, pending, undefined, {
-    userCode: "bcdf ghjk",
-    verificationUri: options.verificationUri,
-  });
+  const server = stalling(600, pending, undefined, "bcdf ghjk");
   const error = await linkDevice(createDeviceSeed(), {
-    host,
+    host: noteHost,
     label: "Laptop",
-    credentials: memory<NoteDeviceCredentials>(),
+    credentials: memory<DeviceCredentials>(),
     checkpoints: memory(),
-    fetch: flowId.fetch,
-    noteOrigin: options.noteOrigin,
+    fetch: server.fetch,
     signal: stop.signal,
     onPrompt: (prompt) => {
       prompts.push(prompt);
@@ -1083,7 +1108,7 @@ async function promptFor(
     () => null,
     (reason: Error) => reason.message,
   );
-  return { prompts, error, authorized: flowId.authorized };
+  return { prompts, error, authorized: server.authorized };
 }
 /** The device's window runs on `performance.now()`; these tests move it, and the wall clock with it. */
 let skew = 0;
@@ -1092,7 +1117,7 @@ function advance(ms: number) {
   skew += ms;
   setSystemTime(new Date(Date.now() + ms));
 }
-/** A vault under Flow ID's own key `keyX` that lists the device, its handoff sealed under the secret Flow ID searched out. */
+/** A vault under the server's own key `keyX` that lists the device, its handoff sealed under the secret it searched out. */
 async function substitute(
   seed: Uint8Array,
   secret: string,
@@ -1100,16 +1125,16 @@ async function substitute(
 ) {
   const device = await createSeedRecipient(seed, "device", "Laptop");
   const keyX = new Uint8Array(32).fill(77);
-  const flowAdmin = await passkeyAdmin(
+  const theirAdmin = await passkeyAdmin(
     new Uint8Array(32).fill(5),
-    "flow-id",
+    "their-passkey",
     did,
   );
   const theirs = await signedVault(
     keyX,
     { did, vault: crypto.randomUUID(), epoch: 1 },
-    listsDevice ? [flowAdmin.recipient, device] : [flowAdmin.recipient],
-    flowAdmin,
+    listsDevice ? [theirAdmin.recipient, device] : [theirAdmin.recipient],
+    theirAdmin,
     "create",
   );
   return {
@@ -1149,48 +1174,37 @@ describe("the device keeps its own ten minutes, and no search carries over", () 
     setSystemTime();
   });
 
-  test("a code Flow ID says lasts thirty days is refused before the secret is shown", async () => {
-    const flowId = stalling(30 * 24 * 3600, issued);
-    const { prompts, outcome } = attempt(createDeviceSeed(), flowId);
+  test("a code the server says lasts thirty days is refused before the secret is shown", async () => {
+    const server = stalling(30 * 24 * 3600, issued);
+    const { prompts, outcome } = attempt(createDeviceSeed(), server);
     expect(await outcome).toEqual({ checkpoint: null, error: LINK_EXPIRED });
     expect(prompts).toEqual([]);
-    expect(flowId.calls.token).toBe(0);
+    expect(server.calls.token).toBe(0);
   });
 
-  test("a user code Flow ID makes outside the user-code alphabet is refused before the secret is shown", async () => {
+  test("a user code the server makes outside the user-code alphabet is refused before the secret is shown", async () => {
     for (const userCode of ["7K3M-9QXZ", "7K3M9QXZ", "BCDF-GHJ"]) {
-      const flowId = stalling(600, issued, undefined, { userCode });
-      const { prompts, outcome } = attempt(createDeviceSeed(), flowId);
+      const server = stalling(600, issued, undefined, userCode);
+      const { prompts, outcome } = attempt(createDeviceSeed(), server);
       expect(await outcome).toEqual({
         checkpoint: null,
         error: LINK_UNVERIFIED,
       });
       expect(prompts).toEqual([]);
-      expect(flowId.calls.token).toBe(0);
+      expect(server.calls.token).toBe(0);
     }
   });
 
-  test("the link page is NOTE's, built from the user code, whatever verification address Flow ID returns", async () => {
-    for (const verificationUri of [
-      "https://note.flow.talk/link#passkey=eyJyZXF1ZXN0Ijp0cnVlfQ",
-      "https://note.flow.talk/link?code=BCDF-GHJK&passkey=1",
-      "https://note.flow.talk/link?code=MPZX-MWBM",
-      "https://note.flow.talk/recover",
-      "https://note.flow.talk.example/link?code=BCDF-GHJK",
-      "https://evil.example/link?code=BCDF-GHJK",
-    ]) {
-      const { prompts } = await promptFor({ verificationUri });
-      expect(prompts).toHaveLength(1);
-      expect(prompts[0]).not.toHaveProperty("verificationUri");
-      expect(prompts[0]?.userCode).toBe("BCDF-GHJK");
-      expect(prompts[0]?.linkPage).toBe(
-        "https://note.flow.talk/link?code=BCDF-GHJK",
-      );
-    }
+  test("the link page is the host's own, built from the user code, whatever address the server returns", async () => {
+    const { prompts } = await promptFor(host);
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).not.toHaveProperty("verificationUri");
+    expect(prompts[0]?.userCode).toBe("BCDF-GHJK");
+    expect(prompts[0]?.linkPage).toBe(`${host}/link?code=BCDF-GHJK`);
   });
 
-  test("a NOTE origin is https, or http on loopback, and is checked before Flow ID hears of the device", async () => {
-    for (const [noteOrigin, linkPage] of [
+  test("the host is https, or http on loopback, and is checked before anything is sent", async () => {
+    for (const [noteHost, linkPage] of [
       ["https://note.example", "https://note.example/link?code=BCDF-GHJK"],
       ["https://note.example/", "https://note.example/link?code=BCDF-GHJK"],
       [
@@ -1200,11 +1214,11 @@ describe("the device keeps its own ten minutes, and no search carries over", () 
       ["http://localhost:3000", "http://localhost:3000/link?code=BCDF-GHJK"],
       ["http://127.0.0.1:5173", "http://127.0.0.1:5173/link?code=BCDF-GHJK"],
       ["http://[::1]:8080", "http://[::1]:8080/link?code=BCDF-GHJK"],
-    ]) {
-      const { prompts } = await promptFor({ noteOrigin });
+    ] as const) {
+      const { prompts } = await promptFor(noteHost);
       expect(prompts.map((prompt) => prompt.linkPage)).toEqual([linkPage]);
     }
-    for (const noteOrigin of [
+    for (const noteHost of [
       "note.flow.talk",
       "http://note.flow.talk",
       "http://192.168.1.2:3000",
@@ -1216,41 +1230,41 @@ describe("the device keeps its own ten minutes, and no search carries over", () 
       "https://note.flow.talk/?code=MPZX-MWBM",
       "https://note.flow.talk/#passkey=x",
     ]) {
-      const { prompts, error, authorized } = await promptFor({ noteOrigin });
-      expect([noteOrigin, error]).toEqual([noteOrigin, INVALID_NOTE_ORIGIN]);
+      const { prompts, error, authorized } = await promptFor(noteHost);
+      expect([noteHost, error]).toEqual([noteHost, INVALID_NOTE_HOST]);
       expect(prompts).toEqual([]);
       expect(authorized).toEqual([]);
     }
   });
 
-  test("a Flow ID that stalls the token past the device's ten minutes gets no link, whatever it serves later", async () => {
-    const flowId = stalling(LINK_WINDOW_MS / 1000, () => {
-      // Each poll stands for minutes of a search Flow ID is running on the commitment.
+  test("a server that stalls the token past the device's ten minutes gets no link, whatever it serves later", async () => {
+    const server = stalling(LINK_WINDOW_MS / 1000, () => {
+      // Each poll stands for minutes of a search the server is running on the commitment.
       advance(4 * 60_000);
       return pending();
     });
     const { prompts, credentials, checkpoints, outcome } = attempt(
       createDeviceSeed(),
-      flowId,
+      server,
     );
     expect(await outcome).toEqual({ checkpoint: null, error: LINK_EXPIRED });
     expect(prompts).toHaveLength(1);
-    expect(flowId.calls.token).toBeLessThanOrEqual(3);
+    expect(server.calls.token).toBeLessThanOrEqual(3);
     expect(await credentials.read()).toBeNull();
     expect(await checkpoints.read()).toBeNull();
   }, 30_000);
 
-  test("a handoff Flow ID could only seal after the window, once it had the secret, is never accepted", async () => {
+  test("a handoff the server could only seal after the window, once it had the secret, is never accepted", async () => {
     const seed = createDeviceSeed();
-    // Until its search of the commitment finishes, Flow ID serves a vault that doesn't list the device, while the clock runs on.
+    // Until its search of the commitment finishes, the server serves a vault that doesn't list the device, while the clock runs on.
     const decoy = await substitute(seed, "00000000", false);
     const searchDone = Date.now() + LINK_WINDOW_MS + 2 * 60_000;
     let forged: Awaited<ReturnType<typeof substitute>> | null = null;
-    const flowId = stalling(LINK_WINDOW_MS / 1000, issued, () => {
+    const server = stalling(LINK_WINDOW_MS / 1000, issued, () => {
       advance(4 * 60_000);
       return Date.now() > searchDone && forged ? forged.header : decoy.header;
     });
-    const { prompts, checkpoints, outcome } = attempt(seed, flowId);
+    const { prompts, checkpoints, outcome } = attempt(seed, server);
     while (!prompts[0]) await Bun.sleep(10);
     const secret = typedPairingCode(prompts[0].pairingCode);
     forged = await substitute(seed, secret);
@@ -1263,25 +1277,25 @@ describe("the device keeps its own ten minutes, and no search carries over", () 
     ).toBe(forged.vault);
   }, 30_000);
 
-  test("a handoff read Flow ID starts inside the window and answers three days later is refused", async () => {
+  test("a handoff read the server starts inside the window and answers three days later is refused", async () => {
     const seed = createDeviceSeed();
     const { promise: readStarted, resolve: startRead } =
       Promise.withResolvers<void>();
     const { promise: searched, resolve: finishSearch } =
-      Promise.withResolvers<VaultRecordV2>();
-    // Flow ID holds the first read open (in practice by trickling body bytes) while it searches.
-    const flowId = stalling(LINK_WINDOW_MS / 1000, issued, () => {
+      Promise.withResolvers<VaultRecord>();
+    // The server holds the first read open (in practice by trickling body bytes) while it searches.
+    const server = stalling(LINK_WINDOW_MS / 1000, issued, () => {
       startRead();
       return searched;
     });
-    const { prompts, removals, checkpoints, outcome } = attempt(seed, flowId);
+    const { prompts, removals, checkpoints, outcome } = attempt(seed, server);
     await readStarted;
     const secret = typedPairingCode(prompts[0]?.pairingCode ?? "");
     advance(3 * 24 * 60 * 60_000);
     const forged = await substitute(seed, secret);
     finishSearch(forged.header);
     expect(await outcome).toEqual({ checkpoint: null, error: LINK_UNVERIFIED });
-    expect(flowId.calls.records).toBe(1);
+    expect(server.calls.records).toBe(1);
     expect(await checkpoints.read()).toBeNull();
     expect(removals).toEqual(["unverified"]);
     // What the held read carried would have verified; only the check after it kept it out.
@@ -1291,18 +1305,52 @@ describe("the device keeps its own ten minutes, and no search carries over", () 
     ).toBe(forged.vault);
   }, 30_000);
 
+  test("requests that drop while the person approves, or while the handoff lands, don't end the link", async () => {
+    const seed = createDeviceSeed();
+    let polls = 0;
+    let reads = 0;
+    let handoff: VaultRecord | null = null;
+    const server = stalling(
+      LINK_WINDOW_MS / 1000,
+      () => {
+        polls++;
+        if (polls === 1) throw new TypeError("fetch failed");
+        return polls === 2 ? new Response("", { status: 502 }) : issued();
+      },
+      () => {
+        reads++;
+        if (reads === 1) throw new TypeError("fetch failed");
+        return handoff;
+      },
+    );
+    const { prompts, checkpoints, removals, outcome } = attempt(seed, server);
+    while (!prompts[0]) await Bun.sleep(10);
+    const admin = await substitute(
+      seed,
+      typedPairingCode(prompts[0].pairingCode),
+    );
+    handoff = admin.header;
+    expect(await outcome).toMatchObject({
+      checkpoint: { vault: admin.vault },
+      error: null,
+    });
+    expect([polls, reads]).toEqual([3, 2]);
+    expect(await checkpoints.read()).toMatchObject({ vault: admin.vault });
+    expect(removals).toEqual([]);
+  }, 30_000);
+
   test("tokens that arrive after the window, through a fetch that ignores the abort, are refused and never stored", async () => {
     const { promise: polled, resolve: startPoll } =
       Promise.withResolvers<void>();
     const { promise: late, resolve: answer } =
       Promise.withResolvers<Response>();
-    const flowId = stalling(LINK_WINDOW_MS / 1000, () => {
+    const server = stalling(LINK_WINDOW_MS / 1000, () => {
       startPoll();
       return late;
     });
     const { credentials, checkpoints, outcome } = attempt(
       createDeviceSeed(),
-      flowId,
+      server,
     );
     await polled;
     advance(LINK_WINDOW_MS + 60_000);
@@ -1310,19 +1358,19 @@ describe("the device keeps its own ten minutes, and no search carries over", () 
     expect(await outcome).toEqual({ checkpoint: null, error: LINK_EXPIRED });
     expect(await credentials.read()).toBeNull();
     expect(await checkpoints.read()).toBeNull();
-    expect(flowId.calls.records).toBe(0);
+    expect(server.calls.records).toBe(0);
   }, 30_000);
 
   test("a caller can't stretch the handoff wait past PUBLISH_WAIT_MS", async () => {
     const seed = createDeviceSeed();
     const decoy = await substitute(seed, "00000000", false);
-    const flowId = stalling(LINK_WINDOW_MS / 1000, issued, () => {
+    const server = stalling(LINK_WINDOW_MS / 1000, issued, () => {
       advance(30_000);
       return decoy.header;
     });
-    const { outcome } = attempt(seed, flowId, 10 * 60_000);
+    const { outcome } = attempt(seed, server, 10 * 60_000);
     expect(await outcome).toEqual({ checkpoint: null, error: LINK_UNVERIFIED });
-    expect(flowId.calls.records).toBeLessThanOrEqual(PUBLISH_WAIT_MS / 30_000);
+    expect(server.calls.records).toBeLessThanOrEqual(PUBLISH_WAIT_MS / 30_000);
   }, 30_000);
 
   test("each attempt commits under a fresh nonce, so a table built from one link says nothing about the next", async () => {
@@ -1390,7 +1438,7 @@ async function rotate(w: Linked) {
     {
       kind: "change",
       sequence: nextSequence(metadata, null),
-      recipients: recipientsOf(metadata),
+      recipients: metadata.recipients,
       signer: w.admin.admin,
     },
     "created",
@@ -1401,7 +1449,7 @@ async function rotate(w: Linked) {
     { key: w.admin.key, epoch: 1 },
     { key, epoch: 2 },
   );
-  const writer = new AuthVaultTransport(w.note.browserRpc, {
+  const writer = new VaultTransport(w.note.browserRpc, {
     key,
     did,
     ...state,
@@ -1409,6 +1457,52 @@ async function rotate(w: Linked) {
   await writer.writeSnapshot(entries, snapshot.cid);
   writer.stop();
 }
+
+test("edits a re-key left behind are reported on every open until they are discarded, even after one that was cut short", async () => {
+  const w = await linked();
+  const before = await open(w.seed, deviceOptions(w));
+  await before.sync();
+  await before.saveNote({ id: "kept", path: "Kept.md", source: "# Kept" });
+  await before.stop();
+  await rotate(w);
+
+  // The new epoch's pin is saved, then the app quits before anyone could act on the edits.
+  const quit = new Error("The app quit");
+  await expect(
+    openDeviceVault(w.seed, {
+      ...deviceOptions(w),
+      checkpoints: {
+        read: w.checkpoints.read,
+        write: async (value) => {
+          await w.checkpoints.write(value);
+          throw quit;
+        },
+      },
+    }),
+  ).rejects.toBe(quit);
+  expect(await w.checkpoints.read()).toMatchObject({ epoch: 2 });
+
+  const reopened = await open(w.seed, deviceOptions(w));
+  expect(reopened.stranded?.count).toBe(1);
+  await reopened.stop();
+
+  const unreadable = spyOn(
+    VaultDatabase.prototype,
+    "transaction",
+  ).mockImplementationOnce(() => {
+    throw new Error("The database is damaged");
+  });
+  const damaged = await open(w.seed, deviceOptions(w));
+  unreadable.mockRestore();
+  expect(damaged.stranded?.count).toBeNull();
+  await damaged.stop();
+
+  const handled = await open(w.seed, deviceOptions(w));
+  expect(handled.stranded?.count).toBe(1);
+  await handled.stranded?.discard();
+  await handled.stop();
+  expect((await open(w.seed, deviceOptions(w))).stranded).toBeUndefined();
+}, 30_000);
 
 test("a rotation's stranded edits stay behind stop(), so deleting the device's storage stays final", async () => {
   const w = await linked();
@@ -1425,6 +1519,7 @@ test("a rotation's stranded edits stay behind stop(), so deleting the device's s
   const after = await open(w.seed, deviceOptions(w));
   const { stranded } = after;
   expect(stranded?.count).toBe(1);
+  expect(after.unreadable()).toBe(0);
   const blob = await stranded?.download();
   expect(JSON.parse((await blob?.text()) ?? "{}")).toMatchObject({
     epoch: 1,

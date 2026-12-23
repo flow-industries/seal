@@ -1,6 +1,6 @@
-import type { VaultRecipient } from "../crypto/access-v3.ts";
+import type { VaultRecipient } from "../crypto/access.ts";
 import type { RevisionOrigin } from "../crypto/authorship.ts";
-import type { RecoveryFile, RecoveryFileV2 } from "../crypto/index.ts";
+import type { RecoveryFile } from "../crypto/index.ts";
 import type { UnsealedEntry } from "../sync/rekey.ts";
 import type {
   ContentSource,
@@ -29,6 +29,13 @@ export interface NoteView {
   origin?: RevisionOrigin;
 }
 
+/** Where a save kept its change instead of its note, which another writer changed or removed meanwhile (`ConflictCopy`). */
+export interface KeptBeside {
+  copy: NoteView;
+  removed?: "trashed" | "deleted";
+  /** The copy sync made of this device's unsynced edit to the note. */
+  earlier?: { id: string; path: string };
+}
 /** A note matching a search, with the line of the task it matched when the query names tasks. */
 export interface NoteSearchResult {
   id: string;
@@ -49,11 +56,24 @@ export interface NoteRuntime {
   folders(): Promise<string[]>;
   createFolder(path: string): Promise<void>;
   trash(): Promise<NoteView[]>;
-  /** `endorsed`: the `holdsCode` digest of the row to sign as the person's own rather than drop another admin's signature. */
-  restore(id: string, endorsed?: string): Promise<void>;
+  /**
+   * Puts a trashed note back under a new id, which it resolves with: at the
+   * top of the notepad, or with `inPlace` in its old folder when that still
+   * has room. `endorsed`: the `holdsCode` digest of the row to sign as the
+   * person's own rather than drop another admin's signature.
+   */
+  restore(id: string, endorsed?: string, inPlace?: boolean): Promise<string>;
   permanentRemove(id: string): Promise<void>;
-  /** `provenance` marks content the person didn't type in the editor (see `Provenance`). */
-  save(note: NoteView, provenance?: Provenance): Promise<void>;
+  /**
+   * `provenance` marks content the person didn't type in the editor (see
+   * `Provenance`). Resolves with the conflict copy that holds `note.source`
+   * when another writer changed the note's text after `note.revision`; the
+   * note itself keeps their change (`ConflictCopy`).
+   */
+  save(
+    note: NoteView,
+    provenance?: Provenance,
+  ): Promise<KeptBeside | undefined>;
   /**
    * Who wrote code that saving `note` from `sources` would sign and so let
    * run by itself; ask the person first. Null when it would promote nothing.
@@ -62,7 +82,7 @@ export interface NoteRuntime {
     note: Pick<NoteView, "path"> & { id?: string },
     sources?: readonly ContentSource[],
   ): Promise<string | null>;
-  /** Whether `trust` can record anything here: not in a session over an unsigned root, which vouches for nobody. */
+  /** Whether `trust` can record anything here: only a session that signs what it writes can. */
   canTrust(): boolean;
   /** Signs exactly these revisions as the person's own after they chose to trust them; refuses any that changed. */
   trust(revisions: readonly RevisionRef[]): Promise<void>;
@@ -91,9 +111,10 @@ export interface NoteRuntime {
   subscribeTrustLoss?(listener: (loss: TrustLoss) => void): () => void;
   subscribe?(listener: SyncListener): () => void;
   sync?(): Promise<SyncReport>;
-  recovery?(): Promise<Blob>;
-  /** Who can open a signed vault, as this runtime last verified it; absent or null while access is unsigned. */
-  access?(): VaultAccessView | null;
+  /** The host's own words for the refusal the last save met, when it gave any. */
+  refusalDetail?(): string | undefined;
+  /** Who can open the vault, as this runtime last verified it; absent on a runtime that never syncs. */
+  access?(): VaultAccessView;
   /** Entries the last sync couldn't read; they stay out of this device until a re-key drops them. */
   unreadable?(): number;
   lock(): void;
@@ -102,11 +123,16 @@ export interface NoteRuntime {
 export interface SyncReport {
   /**
    * The sync read the vault from the PDS and applied it, so what this
-   * device reads now reflects the vault. False when the PDS couldn't be
+   * device reads now reflects the vault. False when the host couldn't be
    * reached or refused the read, or the vault stopped: plan nothing against
    * a vault no sync has read.
    */
   read: boolean;
+  /**
+   * Items the vault holds that this device can't read, such as a newer
+   * client's. They are missing from what it reads, but they weren't deleted.
+   */
+  unreadable: number;
 }
 export interface VaultAccessView {
   did: string;
@@ -122,24 +148,27 @@ export const SYNC_LOCKED = "Your notepad changed. Unlock again.";
 export const SYNCED = "Synced";
 export const SYNC_PENDING = "Saved locally · Sync pending";
 export const SYNC_BLOCKED = "Saved locally · Sync blocked";
-export const SYNC_QUOTA_REACHED = "Saved locally · PDS quota reached";
-export const SYNC_RATE_LIMITED = "Saved locally · PDS upload limit reached";
+export const SYNC_QUOTA_REACHED = "Saved locally · Your account’s host is full";
+export const SYNC_RATE_LIMITED =
+  "Saved locally · Your account’s host is limiting uploads";
 export const SYNC_TOO_LARGE = "Saved locally · Notepad too large to sync";
-export const SYNC_AUTHORIZATION_REQUIRED =
-  "Saved locally · Sync needs authorization";
-/** No complete answer came back from Flow ID, or Flow ID stopped receiving the request; the cause may be on either side. Sync keeps its normal cadence. */
-export const SYNC_CONNECTION_FAILED =
-  "Saved locally · Connection to Flow ID failed";
-/** Flow ID has too many uploads in flight for this account; each such answer gets one retry after its short wait. */
+/** The host refuses files of the one size a notepad is stored in, so nothing the person deletes helps. */
+export const SYNC_HOST_SIZE =
+  "Saved locally · Your account’s host refuses files this large";
+/** NOTE may no longer save for this account. Edits stay here until the person signs in again. */
+export const SYNC_RECONNECT_REQUIRED = "Saved locally · Reconnect to sync";
+/** No complete answer came back, or the server stopped receiving the request; the cause may be on either side. Sync keeps its normal cadence. */
+export const SYNC_CONNECTION_FAILED = "Saved locally · Connection failed";
+/** NOTE has too many uploads in flight for this account; each such answer gets one retry after its short wait. */
 export const SYNC_BUSY = "Saved locally · Syncing again in a moment";
 /**
  * Why a request didn't go through, after a `transientFailure`. "Connection"
- * covers both a lost answer and an upload Flow ID stopped receiving, and the
+ * covers both a lost answer and an upload NOTE stopped receiving, and the
  * cause may be on either side, so neither line blames the person's network.
  */
 export const TRANSIENT_CAUSES = {
-  connection: "The connection to Flow ID failed.",
-  busy: "Flow ID is busy with other uploads from your account.",
+  connection: "The connection failed.",
+  busy: "NOTE is busy with other uploads from your account.",
 } as const;
 /** What an unlock or a link says after a `transientFailure`. */
 export const TRANSIENT_FAILURES = {
@@ -151,7 +180,8 @@ export const TRANSIENT_FAILURES = {
 export type SyncRefusal =
   | typeof SYNC_QUOTA_REACHED
   | typeof SYNC_RATE_LIMITED
-  | typeof SYNC_TOO_LARGE;
+  | typeof SYNC_TOO_LARGE
+  | typeof SYNC_HOST_SIZE;
 const NEXT_SYNC = " · Next sync ";
 export type SyncBackoffStatus = `${SyncRefusal}${typeof NEXT_SYNC}${string}`;
 
@@ -175,6 +205,7 @@ export function parseSyncBackoff(
     SYNC_QUOTA_REACHED,
     SYNC_RATE_LIMITED,
     SYNC_TOO_LARGE,
+    SYNC_HOST_SIZE,
   ] as const)
     if (status.startsWith(`${refusal}${NEXT_SYNC}`))
       return { refusal, time: status.slice(refusal.length + NEXT_SYNC.length) };
@@ -212,27 +243,12 @@ export type SyncStatus =
   | typeof SYNC_CONNECTION_FAILED
   | typeof SYNC_BUSY
   | SyncBackoffStatus
-  | typeof SYNC_AUTHORIZATION_REQUIRED;
+  | typeof SYNC_RECONNECT_REQUIRED;
 
 /** An unlock failure whose message is written for the person unlocking. */
 export class UnlockError extends Error {}
-export class VaultMigrationRequiredError extends UnlockError {
-  constructor() {
-    super(
-      "Your notepad needs its storage update before sync. Your stored notes haven’t been changed.",
-    );
-  }
-}
-export class LegacyVaultError extends UnlockError {
-  constructor() {
-    super(
-      "This notepad uses an older format. You can discard it and start fresh.",
-    );
-  }
-}
-
 /**
- * This holder's slot is gone from a vault it had pinned (`slot`), or Flow ID
+ * This holder's slot is gone from a vault it had pinned (`slot`), or NOTE
  * refused its device token (`token`). A missing slot can't be told apart from
  * a header someone rewrote, so that copy doesn't claim a removal happened.
  */
@@ -245,6 +261,32 @@ export class AccessRemovedError extends UnlockError {
         : "This passkey or device isn’t in your notepad’s access any more. If you didn’t remove it, open your notepad on another device and check Access.",
     );
     this.reason = reason;
+  }
+}
+/** The account holds no notepad: `held` when this device had one from it before. */
+export class VaultMissingError extends UnlockError {
+  readonly held: boolean;
+  constructor(held: boolean) {
+    super(
+      held
+        ? "Your account no longer holds your notepad. If you didn’t delete it, keep this device’s copy: it may be the only one left."
+        : "Your account has no notepad yet. Set one up in NOTE first.",
+    );
+    this.held = held;
+  }
+}
+/**
+ * The notepad at `cid` has no slot for this passkey, and this browser's pin
+ * doesn't name it as an admin. The person may replace exactly that record
+ * with a new notepad (`UnlockOptions.startOver`).
+ */
+export class NotListedError extends UnlockError {
+  readonly cid: string;
+  constructor(cid: string) {
+    super(
+      "This passkey can’t open your notepad. Use the passkey you set it up with, or your recovery file. If you have neither, you can start a new notepad.",
+    );
+    this.cid = cid;
   }
 }
 /**
@@ -260,96 +302,14 @@ export class RelinkRequiredError extends UnlockError {
   }
 }
 /**
- * Who a recovery that re-keys keeps:
- * - `fresh`: no trusted pin, so nobody but this passkey (and a v2 file's own
- *   recovery recipient);
- * - `replace`: this browser trusts the current list, but a v1 file can't add
- *   this passkey to it, so nobody else;
- * - `repair`: this browser's trusted pin refuses the current list, so whom it
- *   trusted, provided this passkey was one of its admins, else nobody else.
- */
-export type RecoveryScope = "fresh" | "replace" | "repair";
-/**
- * A recovery that re-keys, and so drops everyone this browser can't confirm,
- * waits for the person to accept that. With no trusted pin it can't tell a
- * planted access list, or a lookalike recipient, from a real one, so it
- * carries nobody over; a v1 file also carries no admin key, so a passkey it
- * adds can't be listed under a statement other devices accept.
+ * A recovery on a browser with no trusted pin waits for the person to accept
+ * that it drops everyone but this passkey and the file: this browser can't
+ * tell a planted access list, or a lookalike recipient, from a real one, so it
+ * gives the notepad a new key and carries nobody over.
  */
 export class RecoveryConfirmationError extends UnlockError {
-  readonly scope: RecoveryScope;
-  constructor(scope: RecoveryScope = "fresh") {
+  constructor() {
     super("Confirm recovery with a new key.");
-    this.scope = scope;
-  }
-}
-/**
- * Flow ID gave no answer about this account's passkeys (`flowIdAnswered`), so
- * an unsigned list can't be replaced yet; opening it unsigned instead would run
- * any MDX a key holder planted. Nothing was written, so trying again is safe.
- */
-export class PasskeysUnavailableError extends UnlockError {
-  constructor() {
-    super(
-      "Couldn’t check your passkeys with Flow ID, so your notepad stayed locked. Nothing was changed. Try again.",
-    );
-  }
-}
-/** An entry on an unsigned list that turning on signed access drops; `createdAt` when Flow ID's list named it. */
-export interface DroppedPasskey {
-  id: string;
-  createdAt?: string;
-}
-/** The root the person was asked about and the entries they accepted dropping from it; it holds for exactly these. */
-export interface MigrationConfirmation {
-  cid: string;
-  dropped: readonly string[];
-}
-/** Names only what a person can match to something: when Flow ID says a passkey was added. */
-function losingAccess(dropped: readonly DroppedPasskey[]) {
-  const added = dropped.flatMap(({ createdAt }) =>
-    createdAt
-      ? [
-          new Date(createdAt).toLocaleDateString(undefined, {
-            dateStyle: "long",
-          }),
-        ]
-      : [],
-  );
-  if (added.length < dropped.length)
-    return dropped.length === 1
-      ? "the other passkey listed on your notepad loses access"
-      : `the ${dropped.length} other passkeys listed on your notepad lose access`;
-  const dates = new Intl.ListFormat(undefined).format(added);
-  return added.length === 1
-    ? `the passkey added on ${dates} loses access`
-    : `the passkeys added on ${dates} lose access`;
-}
-/**
- * Turning on signed access lists only the passkey unlocking now: another
- * passkey's entry can't be verified without that passkey. The person confirms
- * dropping the ones Flow ID still lists, or all of them when its answer can't
- * tell; with enrollment off, a dropped passkey's only way back is a recovery file.
- */
-export class MigrationConfirmationError extends UnlockError {
-  readonly confirmation: MigrationConfirmation;
-  /** Finishes "NOTE can vouch only for this passkey, so …". */
-  readonly losing: string;
-  constructor(cid: string, dropped: readonly DroppedPasskey[]) {
-    super("Confirm who keeps access.");
-    this.confirmation = { cid, dropped: dropped.map(({ id }) => id) };
-    this.losing = losingAccess(dropped);
-  }
-}
-/**
- * The root moved while an unlock was signing it, or the write landed and its
- * answer was lost. Nothing was lost either way, and the next unlock sees which.
- */
-export class MigrationInterruptedError extends UnlockError {
-  constructor() {
-    super(
-      "Your notepad changed while it was opening. Your notes are safe. Unlock again.",
-    );
   }
 }
 /**
@@ -359,9 +319,6 @@ export class MigrationInterruptedError extends UnlockError {
  */
 export const UNTRUSTED_CHANGE =
   "NOTE detected an untrusted change to who can open your notepad and stopped to protect it. If you started over with a recovery file on another device, that change is yours: clearing this site’s data in your browser lets this browser open it, and discards any edits it hasn’t synced. If you didn’t, leave this browser as it is and open your notepad on a device you trust.";
-/** Why a notepad opened with signed access still off: its migrating write failed, and the next unlock tries it again. */
-export const MIGRATION_PENDING =
-  "Your notes are safe, but syncing with your PDS is failing, so NOTE couldn’t finish signing who can open your notepad. Notes with code show their source until it can. NOTE tries again the next time you unlock.";
 /**
  * Entries that couldn't be re-sealed; dropping them lets the removal finish.
  * `revoked` says the removed devices' tokens were already revoked on an
@@ -369,16 +326,24 @@ export const MIGRATION_PENDING =
  */
 export class RekeyBlockedError extends UnlockError {
   readonly failed: UnsealedEntry[];
-  constructor(failed: UnsealedEntry[], revoked = false) {
+  constructor(failed: UnsealedEntry[], revoked = false, reset = false) {
     const items = failed.length === 1 ? "one item" : `${failed.length} items`;
-    super(
-      revoked
+    let message: string;
+    if (reset)
+      message = revoked
+        ? `NOTE couldn’t re-encrypt ${items}, so the reset didn’t finish, though linked devices were already signed out. Remove the items to finish.`
+        : `NOTE couldn’t re-encrypt ${items}, so nothing was reset. Remove them to finish.`;
+    else
+      message = revoked
         ? `NOTE couldn’t re-encrypt ${items}, so the removal didn’t finish. Whoever you removed can still read new notes until it does. Remove the items to finish.`
-        : `NOTE couldn’t re-encrypt ${items}, so nobody was removed. They may have been written by the device you’re removing. Remove them to finish.`,
-    );
+        : `NOTE couldn’t re-encrypt ${items}, so nobody was removed. They may have been written by the device you’re removing. Remove them to finish.`;
+    super(message);
     this.failed = failed;
   }
 }
+/** A reset that didn't publish: everyone listed before still opens the vault's current key. */
+export const RESET_INCOMPLETE =
+  "Resetting who can open your notepad didn’t finish. Until you try again, everyone listed before can still open it.";
 /** A removal that didn't publish: the removed holders still open the vault's current key. */
 export class AccessChangeIncompleteError extends UnlockError {
   constructor(names: string, plural: boolean) {
@@ -396,38 +361,66 @@ export interface UnlockResult {
   runtime: NoteRuntime;
   status: typeof SYNC_PENDING | typeof SYNCED;
   /**
-   * Present when the notepad opened before the PDS confirmed its header. It
+   * Present when the notepad opened before the host confirmed its header. It
    * rejects with the reason once that check fails and the runtime is locked.
    */
   verified?: Promise<void>;
   /** Edits left in an earlier epoch's local database, sealed under a key this session doesn't hold. */
   stranded?: StrandedEdits;
-  /** Something the person should know about how this unlock went. */
-  notice?: string;
 }
+/** Reported on every open until `discard`, however the opens before it ended. */
 export interface StrandedEdits {
-  count: number;
+  /** Null when the earlier database couldn't be read, so there may be some. */
+  count: number | null;
   /** The encrypted edits as JSON, to keep until they can be opened again. */
   download(): Promise<Blob>;
+  /** Deletes them for good. Call it only once the person kept them, or gave them up. */
+  discard(): Promise<void>;
 }
 
-/** An admin's change to who can open a signed vault. */
+/** An admin's change to who can open a vault. */
 export interface AccessChange {
-  /** Recipient ids to remove. Any removal re-keys the whole vault under a new epoch. */
+  /** Recipient ids to remove. Any removal re-keys the whole vault under a new epoch. With `reset`, everyone listed but this passkey, exactly as the person saw them. */
   revoke: string[];
+  /**
+   * The person, on a browser that can't change access, chose to give the
+   * notepad a new key only this passkey opens (`changeVaultAccess`). Only
+   * the Access panel's confirmation sets it.
+   */
+  reset?: true;
   /** A recovery file the person already saved, whose recipient this change lists. */
-  recovery?: RecoveryFileV2;
+  recovery?: RecoveryFile;
   /** `digest`s of entries a re-key couldn't re-seal (`RekeyBlockedError`) that the person chose to delete. */
   drop?: string[];
 }
+/**
+ * At most one of `setup`, `recovery` and `startOver`. A new notepad always
+ * takes the recovery file the person already saved and gave back, read from
+ * their copy: it lists the file's key beside the passkey's in its first
+ * statement, so no notepad ever has a passkey as its only way in.
+ */
 export interface UnlockOptions {
-  setup?: boolean;
-  recovery?: RecoveryFile | RecoveryFileV2;
+  setup?: RecoveryFile;
+  recovery?: RecoveryFile;
+  /** With `recovery`: open with the file alone, for this session, on a device whose passkeys can't open a notepad. Access stays as it is. */
+  sessionOnly?: boolean;
   /** The person accepted recovering with a new key (`RecoveryConfirmationError`). */
   confirmRecovery?: boolean;
-  /** The person accepted that turning on signed access drops these entries from this root (`MigrationConfirmationError`). */
-  confirmMigration?: MigrationConfirmation;
-  resetLegacy?: boolean;
+  /**
+   * The person confirmed deleting the notepad at `cid`, which they can't open,
+   * for a new one this passkey and `recovery` open. Only the locked screen's
+   * typed confirmation sets it.
+   */
+  startOver?: { cid: string; recovery: RecoveryFile };
   change?: AccessChange;
 }
 export type UnlockVault = (options?: UnlockOptions) => Promise<UnlockResult>;
+
+/** This passkey opens the record, or this browser's pin names it an admin: Access, not a start-over, changes that notepad. */
+export const START_OVER_LISTED =
+  "This passkey can open your notepad, so nothing was deleted. Unlock to open it.";
+/** The put went out but never came back confirmed, so the old notepad may already be replaced. */
+export const START_OVER_UNCONFIRMED =
+  "Couldn’t confirm your new notepad. Linked devices were signed out; link them again once your notepad opens. Unlock again before trying anything else.";
+/** A start-over failed once its write went out and the host didn't refuse it, so the old notepad may already be replaced, whatever stopped it. */
+export class ResetUnconfirmedError extends UnlockError {}

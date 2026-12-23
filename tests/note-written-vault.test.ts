@@ -10,38 +10,26 @@ import {
   unlockVaultWithSeed,
 } from "../src/app/unlock.ts";
 import {
-  deriveSeed,
-  unwrapAccessKey,
-  v2PrfInput,
-} from "../src/crypto/access-v2.ts";
-import {
   acceptAccess,
   accessMetadataSchema,
   createSeedRecipient,
   openSealedToSeed,
   openWithSeed,
   passkeyAdmin,
-  passkeyBinding,
   pinnedAccessSchema,
-  recipientsOf,
   seedSigningKey,
-  UNTRUSTED_ACCESS,
   vaultRecipientSchema,
-} from "../src/crypto/access-v3.ts";
+} from "../src/crypto/access.ts";
 import { entrySigner } from "../src/crypto/authorship.ts";
-import {
-  encryptContainerBase,
-  encryptContainerJournal,
-} from "../src/crypto/container.ts";
+import { encryptContainerJournal } from "../src/crypto/container.ts";
 import {
   deviceAuthorizeMessage,
   linkCommitment,
   matchesLinkCommitment,
-  pairingCode,
   sealLinkHandoff,
   typedPairingCode,
 } from "../src/crypto/link.ts";
-import { passkeyRequestChallenge } from "../src/crypto/passkey-proof.ts";
+import { deriveSeed, prfInput, unwrapAccessKey } from "../src/crypto/slots.ts";
 import { handedCheckpoint } from "../src/device/client.ts";
 import {
   decodeSnapshot,
@@ -55,6 +43,7 @@ import {
 } from "../src/sync/vault-transport.ts";
 import { createSession } from "../src/vault/session.ts";
 import { revisionDigest } from "../src/vault/storage.ts";
+import { sealedBase } from "./container-fixture.ts";
 import golden from "./fixtures/note-v3-vault.json" with { type: "json" };
 
 // Written by NOTE's own code before this package existed (`note-v3-vault.json`):
@@ -63,18 +52,16 @@ import golden from "./fixtures/note-v3-vault.json" with { type: "json" };
 // so every check here reads it exactly as it was written.
 //
 // Every `flow-note/…` domain string in `src/` is frozen, and this file alone
-// fails when any one of the 25 changes:
+// fails when any one of the 21 changes:
 // - crypto/index: `v1`;
 // - crypto/container: `v2`, twice;
-// - crypto/access-v2: `v2/prf`, `v2/access-recipient`, `v2/access-header`,
-//   `v${version}/access-wrap`;
-// - crypto/access-v3: `v3/seed-recipient`, `v3/admin-sign`, `v3/upgrade`,
-//   `v2/access-recipient`, `v3/${purpose}`, `v3/access-salt`, `v3/access`,
-//   `v3/admin`, `v3/recipient`, `v3/statement`;
+// - crypto/slots: `v2/prf`, `v2/access-recipient`, `v2/access-header`,
+//   `v3/access-wrap`;
+// - crypto/access: `v3/seed-recipient`, `v3/admin-sign`, `v3/${purpose}`,
+//   `v3/access-salt`, `v3/access`, `v3/admin`, `v3/recipient`, `v3/statement`;
 // - crypto/authorship: `v3/entry`;
-// - crypto/link: `v3/pairing`, `v3/link-commitment`, `v3/device-authorize`,
-//   `v3/link`, twice, and `v3/link-secret-key`;
-// - crypto/passkey-proof: `v3/passkey-request`.
+// - crypto/link: `v3/link-commitment`, `v3/device-authorize`,
+//   `v3/link`, twice, and `v3/link-secret-key`.
 Dexie.dependencies.IDBKeyRange = IDBKeyRange;
 afterEach(() => {
   Dexie.dependencies.indexedDB = new IDBFactory();
@@ -124,13 +111,15 @@ const material = async () => {
 
 test("the device's seed and the admin passkey's PRF both open the vault NOTE wrote", async () => {
   const { key, prf, seed } = await material();
-  expect((await openWithSeed(header, seed, did)).key).toEqual(key);
-  expect((await unwrapAccessKey(header, prf, credentialId, did)).key).toEqual(
-    key,
-  );
+  expect(await openWithSeed(header, seed, did)).toEqual(key);
+  expect(await unwrapAccessKey(header, prf, credentialId, did)).toEqual(key);
   const { manifest, metadata } = await readVerifiedVaultRoot(key, did, record);
   expect(manifest).toMatchObject({ vault, epoch });
   await acceptAccess(metadata, { did, vault, epoch }, checkpoint.pinned);
+  // Read afresh, it pins the very digests NOTE pinned.
+  expect(await acceptAccess(metadata, { did, vault, epoch }, null)).toEqual(
+    checkpoint.pinned,
+  );
 });
 
 /** The link tag as NOTE keyed it, kept apart from `src/` so a changed domain string there fails here. */
@@ -168,8 +157,7 @@ test("the handoff NOTE sealed to the device is keyed as seal keys one, and seed 
   const { key, seed } = await material();
   const own = await createSeedRecipient(seed, "device");
   const { metadata } = await readVerifiedVaultRoot(key, did, record);
-  if (!("version" in metadata) || !metadata.link)
-    throw new Error("NOTE's vault carries no handoff");
+  if (!metadata.link) throw new Error("NOTE's vault carries no handoff");
   expect(await openSealedToSeed(decode(metadata.link.sealed), seed)).toEqual(
     await linkTagAsNoteKeyed(secret, own.id),
   );
@@ -188,7 +176,6 @@ test("the handoff NOTE sealed to the device is keyed as seal keys one, and seed 
   let saved: Checkpoint | null = null;
   const port: SeedUnlockPort = {
     current: () => ({
-      userId: "owner",
       did,
       recipientId: own.id,
       sessionVersion: 0,
@@ -197,7 +184,6 @@ test("the handoff NOTE sealed to the device is keyed as seal keys one, and seed 
     saveCheckpoint: async (value) => {
       saved = value;
     },
-    resolve: async () => ({ did, active: true, authorized: true }),
     readHeader: async () => ({ header: record, cid: golden.record.cid }),
     runners: checkpoint.runners,
     runtime: (session) => localRuntime(session),
@@ -211,7 +197,7 @@ test("the handoff NOTE sealed to the device is keyed as seal keys one, and seed 
   }
 });
 
-test("keys, recipient ids, the pairing code and the device's link messages derive as NOTE derived them", async () => {
+test("keys, recipient ids and the device's link messages derive as NOTE derived them", async () => {
   const { prf, seed } = await material();
   expect((await passkeyAdmin(prf, credentialId, did)).recipient).toEqual(
     recipients.admin,
@@ -219,9 +205,6 @@ test("keys, recipient ids, the pairing code and the device's link messages deriv
   const device = await createSeedRecipient(seed, "device", "Laptop");
   expect(device).toEqual(recipients.device);
   const { boxPublicKey, signPublicKey = "" } = device;
-  expect(await pairingCode(boxPublicKey, signPublicKey)).toBe(
-    golden.pairingCode,
-  );
   expect(
     sodium.to_hex(
       deviceAuthorizeMessage({
@@ -251,7 +234,7 @@ test("keys, recipient ids, the pairing code and the device's link messages deriv
 test("NOTE's entries keep their digests and signers, and run on the linked device as NOTE decided", async () => {
   const { key, seed } = await material();
   const { metadata } = await readVerifiedVaultRoot(key, did, record);
-  const listed = recipientsOf(metadata);
+  const listed = metadata.recipients;
   const signers = new Map<string, string | null>([
     ["admin", recipients.admin.id],
     ["device", recipients.device.id],
@@ -343,7 +326,7 @@ test("a journal over NOTE's entries seals to the same bytes NOTE's code sealed",
     );
   try {
     const context = { did, vault, epoch: 1 };
-    const { base, chunks } = await encryptContainerBase(
+    const { base, chunks } = await sealedBase(
       key,
       context,
       encodeSnapshot(entries.slice(0, 2).map(({ entry }) => entry)),
@@ -372,30 +355,8 @@ test("a journal over NOTE's entries seals to the same bytes NOTE's code sealed",
   }
 });
 
-test("the PRF input, a legacy passkey's upgrade and a passkey request derive as NOTE derived them", async () => {
-  const { prf } = await material();
-  expect(await v2PrfInput()).toEqual(decode(golden.prfInput));
-
-  const context = { did, vault, epoch };
-  const admin = await passkeyAdmin(prf, credentialId, did);
+test("the PRF input derives as NOTE derived it, and access an old unsigned vault was upgraded with is refused", async () => {
+  expect(await prfInput()).toEqual(decode(golden.prfInput));
   const { upgrade } = golden;
-  expect(
-    await passkeyBinding(prf, credentialId, context, admin.recipient),
-  ).toEqual(upgrade.binding);
-  const signed = accessMetadataSchema.parse(upgrade.metadata);
-  expect(await acceptAccess(signed, context, null)).toEqual(
-    pinnedAccessSchema.parse(upgrade.pinned),
-  );
-  const unbound = { ...signed.statement, binding: undefined };
-  await expect(
-    acceptAccess({ ...signed, statement: unbound }, context, null),
-  ).rejects.toThrow(UNTRUSTED_ACCESS);
-
-  const { request, challenge } = golden.passkeyRequest;
-  expect(request).toMatchObject({
-    did,
-    boxPublicKey: admin.recipient.boxPublicKey,
-    signPublicKey: admin.recipient.signPublicKey,
-  });
-  expect(await passkeyRequestChallenge(request)).toEqual(decode(challenge));
+  expect(accessMetadataSchema.safeParse(upgrade.metadata).success).toBe(false);
 });

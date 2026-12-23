@@ -9,11 +9,11 @@ import {
   passkeyAdmin,
   seedSigningKey,
   type VaultRecipient,
-} from "../crypto/access-v3.ts";
+} from "../crypto/access.ts";
 import type { EntrySigner } from "../crypto/authorship.ts";
 import { createVaultKey } from "../crypto/index.ts";
 import type { SnapshotEntry } from "../sync/vault-snapshot.ts";
-import { AuthVaultTransport } from "../sync/vault-transport.ts";
+import { VaultTransport } from "../sync/vault-transport.ts";
 import { VaultDatabase } from "../vault/storage.ts";
 import { unlockVault } from "./unlock.ts";
 
@@ -31,7 +31,7 @@ async function planted(fill: number) {
   const privateKey = await seedSigningKey(seed);
   const entry: EntrySigner = {
     recipientId: recipient.id,
-    signPublicKey: recipient.signPublicKey ?? "",
+    signPublicKey: recipient.signPublicKey,
     privateKey,
   };
   return { recipient, access: { recipient, privateKey }, entry };
@@ -55,7 +55,7 @@ async function world(tag: string) {
     context,
     {
       recipientId: admin.recipient.id,
-      signPublicKey: admin.recipient.signPublicKey ?? "",
+      signPublicKey: admin.recipient.signPublicKey,
       privateKey: admin.privateKey,
     },
     { id: "mine", name: "Mine.mdx" },
@@ -76,7 +76,7 @@ async function world(tag: string) {
       sequence === 1 ? "create" : "change",
       sequence,
     );
-    const writer = new AuthVaultTransport(pds.rpc, {
+    const writer = new VaultTransport(pds.rpc, {
       key,
       did: owner,
       ...forged,
@@ -86,17 +86,14 @@ async function world(tag: string) {
     writer.stop();
   }
   /** Unlocks with the passkey on this browser and reports each MDX note's origin. */
-  async function unlock(signAccess = true) {
+  async function unlock() {
     const { runtime } = await unlockVault(
       passkeyPort({
-        userId: `first-use-${tag}`,
         did: owner,
         credentialId,
         rpc: pds.rpc,
         prf: () => prf.slice(),
       }),
-      {},
-      signAccess,
     );
     try {
       await runtime.sync?.();
@@ -133,22 +130,21 @@ const held = {
     "Signed by another admin key listed for this notepad, which this browser can’t confirm",
 };
 
-for (const signAccess of [true, false])
-  test(`a fresh browser runs only its own passkey's MDX under an admin a key holder planted (signAccess=${signAccess})`, async () => {
-    const w = await world(`x1-${signAccess}`);
-    const attacker = await planted(41);
-    await w.plant([w.admin.recipient, attacker.recipient], attacker, [
-      w.mine,
-      await w.evil(attacker.entry),
-    ]);
-    const origins = await w.unlock(signAccess);
-    expect(origins.get("evil.mdx")).toEqual(held);
-    expect(origins.get("Mine.mdx")).toEqual({
-      runs: true,
-      author: "Signed by a passkey",
-    });
-    await w.forget();
+test("a fresh browser runs only its own passkey's MDX under an admin a key holder planted", async () => {
+  const w = await world("planted");
+  const attacker = await planted(41);
+  await w.plant([w.admin.recipient, attacker.recipient], attacker, [
+    w.mine,
+    await w.evil(attacker.entry),
+  ]);
+  const origins = await w.unlock();
+  expect(origins.get("evil.mdx")).toEqual(held);
+  expect(origins.get("Mine.mdx")).toEqual({
+    runs: true,
+    author: "Signed by a passkey",
   });
+  await w.forget();
+});
 
 test("the planted admin still doesn't run once the browser has pinned it, or after it signs a change", async () => {
   const w = await world("pinned");
@@ -167,20 +163,5 @@ test("the planted admin still doesn't run once the browser has pinned it, or aft
   const origins = await w.unlock();
   expect(origins.get("evil.mdx")).toEqual(held);
   expect(origins.get("second.mdx")).toEqual(held);
-  await w.forget();
-});
-
-test("a first-use pin leaves the passkey's legacy entry unsigned over a planted list, and doesn't vouch for the planted admin", async () => {
-  const w = await world("upgrade");
-  const attacker = await planted(44);
-  const { signPublicKey: _, ...legacy } = w.admin.recipient;
-  await w.plant([legacy, attacker.recipient], attacker, [
-    await w.evil(attacker.entry),
-  ]);
-  const commits = w.pds.commits;
-  const origins = await w.unlock();
-  expect(origins.get("evil.mdx")).toEqual(held);
-  // An upgrade signed from this pin would re-sign the planted admin into the root.
-  expect(w.pds.commits).toBe(commits);
   await w.forget();
 });

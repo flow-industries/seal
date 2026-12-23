@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { RootMetadata } from "../crypto/access-v3.ts";
+import type { AccessMetadata } from "../crypto/access.ts";
 import { entryAuthorSchema } from "../crypto/authorship.ts";
 import type { VaultDatabase } from "../vault/storage.ts";
 import type { RemoteRecord } from "./records.ts";
@@ -46,7 +46,7 @@ export interface VaultSnapshot {
   cid: string;
   entries: SnapshotEntry[];
   /** The verified access the entries' signatures are checked against. */
-  access?: RootMetadata;
+  access?: AccessMetadata;
 }
 export interface VaultSnapshotTransport {
   readonly version: 2;

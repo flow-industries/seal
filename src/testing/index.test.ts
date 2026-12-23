@@ -1,9 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
-import type { NoteDeviceCredentials } from "@flow-industries/id";
 import Dexie from "dexie";
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { AccessRemovedError, SYNC_LOCKED } from "../app/runtime.ts";
-import { createSeedRecipient } from "../crypto/access-v3.ts";
+import { createSeedRecipient } from "../crypto/access.ts";
 import { createVaultKey } from "../crypto/index.ts";
 import {
   createDeviceSeed,
@@ -15,6 +14,7 @@ import {
   NoteChangedError,
   openDeviceVault,
 } from "../device/client.ts";
+import type { DeviceCredentials } from "../note/types.ts";
 import { createSession } from "../vault/session.ts";
 import { databaseName, vaultDatabaseNames } from "../vault/storage.ts";
 import {
@@ -22,7 +22,7 @@ import {
   adminBrowser,
   approveLink,
   dropDevices,
-  fakeFlowId,
+  fakeNote,
   memoryStore,
   openAdminVault,
   TEST_DID,
@@ -40,12 +40,12 @@ async function linkedDevice(
   admin: AdminBrowser,
   label: string,
   indexedDB?: { factory: IDBFactory; keyRange: typeof IDBKeyRange },
-  fetch = admin.flowId.fetch,
+  fetch = admin.note.fetch,
 ) {
   const seed = createDeviceSeed();
   const options = {
     host: TEST_HOST,
-    credentials: memoryStore<NoteDeviceCredentials>(),
+    credentials: memoryStore<DeviceCredentials>(),
     checkpoints: memoryStore<DeviceCheckpoint>(),
     fetch,
     ...(indexedDB && { indexedDB }),
@@ -70,9 +70,9 @@ const vaultDatabases = async () =>
     name.startsWith("flow-note:"),
   );
 
-test("a device and the passkey's notepad exchange notes and attachments through the in-memory Flow ID", async () => {
+test("a device and the passkey's notepad exchange notes and attachments through the in-memory NOTE", async () => {
   Dexie.dependencies.indexedDB = new IDBFactory();
-  const admin = await adminBrowser(fakeFlowId());
+  const admin = await adminBrowser(fakeNote());
   const vault = await (await linkedDevice(admin, "Laptop")).open();
   const note = crypto.randomUUID();
   const attachment = crypto.randomUUID();
@@ -112,12 +112,12 @@ test("a device and the passkey's notepad exchange notes and attachments through 
   expect(await vault.readAttachment(attachment)).toEqual(
     new Uint8Array([1, 2, 3]),
   );
-  expect(admin.flowId.violations).toEqual([]);
+  expect(admin.note.violations).toEqual([]);
 }, 30_000);
 
 test("two devices on one origin keep separate databases, and deleting one's storage leaves the other's", async () => {
   Dexie.dependencies.indexedDB = new IDBFactory();
-  const admin = await adminBrowser(fakeFlowId());
+  const admin = await adminBrowser(fakeNote());
   const first = await linkedDevice(admin, "Work vault");
   const second = await linkedDevice(admin, "Home vault");
   const one = await first.open();
@@ -148,9 +148,9 @@ async function baseOf(vault: DeviceVault, path: string) {
   return { note, base: { revision: note.revision, digest: note.digest } };
 }
 
-test("a strict write refuses a base another device's synced edit replaced; a default one still replaces that edit", async () => {
+test("a strict write refuses a base another device's synced edit replaced; a default one keeps its text beside that edit", async () => {
   Dexie.dependencies.indexedDB = new IDBFactory();
-  const admin = await adminBrowser(fakeFlowId());
+  const admin = await adminBrowser(fakeNote());
   const a = await (await linkedDevice(admin, "Device A")).open();
   const b = await (await linkedDevice(admin, "Device B")).open();
   const id = crypto.randomUUID();
@@ -186,7 +186,7 @@ test("a strict write refuses a base another device's synced edit replaced; a def
   await a.remove(id, moved);
   expect((await a.read()).notes).toEqual([]);
 
-  // Without `current`, the same stale plan is an edit of the older row and replaces B's text.
+  // Without `current`, the same stale plan is an edit of the older row, kept beside B's text.
   const again = crypto.randomUUID();
   await a.saveNote({ id: again, path: "Again.md", source: "first" });
   await a.sync();
@@ -195,13 +195,14 @@ test("a strict write refuses a base another device's synced edit replaced; a def
   await b.saveNote({ ...(await baseOf(b, "Again.md")).note, source: "B" });
   await b.sync();
   await a.sync();
-  await a.saveNote({ ...stale.note, source: "A's plan" });
-  expect((await baseOf(a, "Again.md")).note.source).toBe("A's plan");
+  const { kept } = await a.saveNote({ ...stale.note, source: "A's plan" });
+  expect((await baseOf(a, "Again.md")).note.source).toBe("B");
+  expect((await baseOf(a, kept?.path ?? "")).note.source).toBe("A's plan");
 }, 60_000);
 
 test("a strict attachment save refuses a base the device itself already wrote past", async () => {
   Dexie.dependencies.indexedDB = new IDBFactory();
-  const admin = await adminBrowser(fakeFlowId());
+  const admin = await adminBrowser(fakeNote());
   const vault = await (await linkedDevice(admin, "Laptop")).open();
   const id = crypto.randomUUID();
   const path = "Files/data.bin";
@@ -227,7 +228,7 @@ test("a strict attachment save refuses a base the device itself already wrote pa
 
 test("dropDevices removes every linked device's slot: a running device locks and a new open is refused", async () => {
   Dexie.dependencies.indexedDB = new IDBFactory();
-  const admin = await adminBrowser(fakeFlowId());
+  const admin = await adminBrowser(fakeNote());
   const device = await linkedDevice(admin, "Laptop");
   const vault = await device.open();
   await vault.saveNote({ id: crypto.randomUUID(), path: "A.md", source: "a" });
@@ -279,7 +280,7 @@ test("passkey sessions keep today's database names, and deleting a device's stor
     session.lock();
   }
 
-  const admin = await adminBrowser(fakeFlowId());
+  const admin = await adminBrowser(fakeNote());
   const device = await linkedDevice(admin, "Laptop");
   await (await device.open()).sync();
   const notepad = await openAdminVault(admin);
@@ -315,7 +316,7 @@ test("a device given its own IndexedDB keeps its databases there, and deletes th
   Dexie.dependencies.indexedDB = new IDBFactory();
   const factory = new IDBFactory();
   const indexedDB = { factory, keyRange: IDBKeyRange };
-  const admin = await adminBrowser(fakeFlowId());
+  const admin = await adminBrowser(fakeNote());
   const device = await linkedDevice(admin, "Laptop", indexedDB);
   const vault = await device.open();
   await vault.saveNote({ id: crypto.randomUUID(), path: "A.md", source: "a" });
@@ -327,7 +328,7 @@ test("a device given its own IndexedDB keeps its databases there, and deletes th
 }, 30_000);
 
 /**
- * Flow ID as `admin` serves it, except that vault record requests fail while
+ * NOTE and the host as `admin` serves it, except that vault record requests fail while
  * `offline`, and wait while held: every one, or with `puts` only the writes.
  */
 function unreliable(admin: AdminBrowser) {
@@ -341,16 +342,17 @@ function unreliable(admin: AdminBrowser) {
   };
   let gate = Promise.resolve();
   let arrived = () => {};
-  const fetch: AdminBrowser["flowId"]["fetch"] = async (url, init) => {
-    if (new URL(url).pathname === "/api/atproto/note/records") {
+  const fetch: AdminBrowser["note"]["fetch"] = async (url, init) => {
+    const { pathname } = new URL(url);
+    const put = pathname === "/api/vault/record";
+    if (put || pathname === "/xrpc/com.atproto.repo.getRecord") {
       if (state.offline) throw new TypeError("fetch failed");
-      const put = JSON.parse(String(init.body)).method === "put";
       if (state.held && (put || !state.putsOnly)) {
         arrived();
         await gate;
       }
     }
-    return admin.flowId.fetch(url, init);
+    return admin.note.fetch(url, init);
   };
   return {
     state,
@@ -375,7 +377,7 @@ function unreliable(admin: AdminBrowser) {
 
 test("stop() lets a running save land and waits out a sync in flight, so deleting the device's storage races nothing", async () => {
   Dexie.dependencies.indexedDB = new IDBFactory();
-  const admin = await adminBrowser(fakeFlowId());
+  const admin = await adminBrowser(fakeNote());
   const network = unreliable(admin);
   const device = await linkedDevice(admin, "Laptop", undefined, network.fetch);
   const vault = await device.open();
@@ -399,31 +401,31 @@ test("stop() lets a running save land and waits out a sync in flight, so deletin
   expect(stopped).toBe(false);
   network.state.release();
   await stopping;
-  expect(await syncing).toEqual({ read: false });
+  expect(await syncing).toMatchObject({ read: false });
   await deleteDeviceStorage(device.seed);
   expect(await vaultDatabases()).toEqual([]);
 }, 30_000);
 
 test("sync() says whether it read the vault from the PDS", async () => {
   Dexie.dependencies.indexedDB = new IDBFactory();
-  const admin = await adminBrowser(fakeFlowId());
+  const admin = await adminBrowser(fakeNote());
   const network = unreliable(admin);
   const vault = await (
     await linkedDevice(admin, "Laptop", undefined, network.fetch)
   ).open();
-  expect(await vault.sync()).toEqual({ read: true });
+  expect(await vault.sync()).toMatchObject({ read: true });
   network.state.offline = true;
-  expect(await vault.sync()).toEqual({ read: false });
+  expect(await vault.sync()).toMatchObject({ read: false });
   network.state.offline = false;
-  expect(await vault.sync()).toEqual({ read: true });
+  expect(await vault.sync()).toMatchObject({ read: true });
   await vault.stop();
-  expect(await vault.sync()).toEqual({ read: false });
+  expect(await vault.sync()).toMatchObject({ read: false });
 }, 30_000);
 
 /** Alpha, Beta and an Index linking to both, as one device holds them. */
 async function linkedNotes() {
   Dexie.dependencies.indexedDB = new IDBFactory();
-  const admin = await adminBrowser(fakeFlowId());
+  const admin = await adminBrowser(fakeNote());
   const vault = await (await linkedDevice(admin, "Laptop")).open();
   const ids = {
     alpha: crypto.randomUUID(),
@@ -527,7 +529,7 @@ test("moves repair links by default, and re-target links an editor already rewro
 
 test("a sync() that finds one running waits for a run of its own, so a save made meanwhile reaches the PDS before stop()", async () => {
   Dexie.dependencies.indexedDB = new IDBFactory();
-  const admin = await adminBrowser(fakeFlowId());
+  const admin = await adminBrowser(fakeNote());
   const network = unreliable(admin);
   const vault = await (
     await linkedDevice(admin, "Laptop", undefined, network.fetch)
@@ -548,8 +550,8 @@ test("a sync() that finds one running waits for a run of its own, so a save made
   });
   const second = vault.sync();
   network.state.release();
-  expect(await first).toEqual({ read: true });
-  expect(await second).toEqual({ read: true });
+  expect(await first).toMatchObject({ read: true });
+  expect(await second).toMatchObject({ read: true });
   await vault.stop();
   const notepad = await openAdminVault(admin);
   try {
@@ -564,7 +566,7 @@ test("a sync() that finds one running waits for a run of its own, so a save made
 
 test("a repairLinks predicate is asked about each linking note at its path after the move, the moved note's own links included", async () => {
   Dexie.dependencies.indexedDB = new IDBFactory();
-  const admin = await adminBrowser(fakeFlowId());
+  const admin = await adminBrowser(fakeNote());
   const vault = await (await linkedDevice(admin, "Laptop")).open();
   const moved = crypto.randomUUID();
   await vault.saveNote({
@@ -591,7 +593,7 @@ test("a repairLinks predicate is asked about each linking note at its path after
 
 test("a status listener that throws neither fails a sync nor stops later sync() calls from waiting for a run of their own", async () => {
   Dexie.dependencies.indexedDB = new IDBFactory();
-  const admin = await adminBrowser(fakeFlowId());
+  const admin = await adminBrowser(fakeNote());
   const network = unreliable(admin);
   const vault = await (
     await linkedDevice(admin, "Laptop", undefined, network.fetch)
@@ -615,8 +617,8 @@ test("a status listener that throws neither fails a sync nor stops later sync() 
   await network.state.reached;
   const joined = vault.sync();
   network.state.release();
-  expect(await running).toEqual({ read: true });
-  expect(await joined).toEqual({ read: true });
+  expect(await running).toMatchObject({ read: true });
+  expect(await joined).toMatchObject({ read: true });
   expect(heard.length).toBeGreaterThan(0);
   throwing = false;
   unsubscribe();
@@ -634,7 +636,7 @@ test("a status listener that throws neither fails a sync nor stops later sync() 
   expect(settled).toBe(false);
   network.state.release();
   await next;
-  expect(await later).toEqual({ read: true });
+  expect(await later).toMatchObject({ read: true });
   await vault.stop();
   const notepad = await openAdminVault(admin);
   try {

@@ -1,12 +1,8 @@
 import sodium from "libsodium-wrappers-sumo";
 import { z } from "zod";
-import { encoded32 } from "./access-v2.ts";
-import {
-  encoded64,
-  type RootMetadata,
-  type VaultRecipient,
-} from "./access-v3.ts";
+import { encoded64, type VaultRecipient } from "./access.ts";
 import type { Envelope } from "./index.ts";
+import { encoded32 } from "./slots.ts";
 
 const encoder = new TextEncoder();
 export const entryAuthorSchema = z
@@ -32,10 +28,8 @@ export interface EntrySigner {
   signPublicKey: string;
   privateKey: Uint8Array;
 }
-/** A signed vault's verified recipients; null for an unsigned (v2) vault, whose recipients can't sign, and for a session that was never told its access. */
+/** A vault's verified recipients; null for a session that was never told its access. */
 export type EntryAuthority = readonly VaultRecipient[] | null;
-export const authorityOf = (metadata: RootMetadata): EntryAuthority =>
-  "version" in metadata ? metadata.recipients : null;
 /** Whether a revision may run, and whom Note details credits with it. */
 export interface RevisionOrigin {
   runs: boolean;

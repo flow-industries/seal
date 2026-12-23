@@ -8,14 +8,15 @@ import { localRuntime } from "./local-runtime.ts";
 import {
   LOCK_FLUSH_TIMEOUT_MS,
   type NoteRuntime,
-  SYNC_AUTHORIZATION_REQUIRED,
   SYNC_BLOCKED,
   SYNC_BUSY,
   SYNC_CONNECTION_FAILED,
+  SYNC_HOST_SIZE,
   SYNC_LOCKED,
   SYNC_PENDING,
   SYNC_QUOTA_REACHED,
   SYNC_RATE_LIMITED,
+  SYNC_RECONNECT_REQUIRED,
   SYNC_TOO_LARGE,
   SYNCED,
   type SyncBackoffStatus,
@@ -27,11 +28,19 @@ import {
   waitAtMost,
 } from "./runtime.ts";
 
+/** How often an open notepad looks for changes made elsewhere. */
 export const SYNC_INTERVAL_MS = 30_000;
+/**
+ * The least time between two saves while the person writes: the account's host
+ * counts uploads per day, across every app that uses it. Hiding the page and
+ * `sync()` save at once; `lock()` saves nothing, so an app that locks by
+ * choice calls `sync()` first.
+ */
+export const SAVE_INTERVAL_MS = 90_000;
 /** The wait after each consecutive refusal; the last one repeats. */
 export const SYNC_BACKOFF_MS = [60_000, 120_000, 300_000, 900_000, 1_800_000];
 /**
- * How long sync waits after Flow ID answers that too many uploads are in
+ * How long sync waits after NOTE answers that too many uploads are in
  * flight: its `Retry-After`, kept within a second and a minute, or 5 seconds
  * when it gave none. A busy answer clears as soon as an upload ends, so it
  * never climbs `SYNC_BACKOFF_MS`.
@@ -46,10 +55,11 @@ const refusals = new Map<SyncResult["blocked"], SyncRefusal>([
   ["quota", SYNC_QUOTA_REACHED],
   ["rate-limited", SYNC_RATE_LIMITED],
   ["too-large", SYNC_TOO_LARGE],
+  ["host-size", SYNC_HOST_SIZE],
 ]);
 
 function syncStatus(blocked: SyncResult["blocked"], pending: number) {
-  if (blocked === "consent") return SYNC_AUTHORIZATION_REQUIRED;
+  if (blocked === "reconnect") return SYNC_RECONNECT_REQUIRED;
   if (blocked === "connection") return SYNC_CONNECTION_FAILED;
   if (blocked) return SYNC_BLOCKED;
   return pending ? SYNC_PENDING : SYNCED;
@@ -62,16 +72,25 @@ function syncStatus(blocked: SyncResult["blocked"], pending: number) {
  * A quota, rate-limit or size refusal stops automatic syncs, and so every upload,
  * for `SYNC_BACKOFF_MS`; `sync()` and a local edit after the wait end it early,
  * and a delete ends a size refusal's wait at once. Each busy answer gets one
- * retry after `busyRetryMs`, and automatic syncs wait for it, so a Flow ID
- * that stays busy is retried at that pace; a failed connection retries on the
- * normal cadence.
+ * retry after `busyRetryMs`, and automatic syncs wait for it, so a server that
+ * stays busy is retried at that pace; any other failure retries when the next
+ * save is due.
  */
 export function synchronizedRuntime(
   session: VaultSession,
   connect: () => Promise<VaultSnapshotTransport>,
   flushLimit = LOCK_FLUSH_TIMEOUT_MS,
 ): NoteRuntime &
-  Required<Pick<NoteRuntime, "subscribe" | "subscribeTrustLoss" | "sync">> & {
+  Required<
+    Pick<
+      NoteRuntime,
+      | "subscribe"
+      | "subscribeTrustLoss"
+      | "sync"
+      | "unreadable"
+      | "refusalDetail"
+    >
+  > & {
     /** Resolves once no sync is running; after `lock()`, none starts again. */
     settled(): Promise<void>;
   } {
@@ -82,6 +101,14 @@ export function synchronizedRuntime(
   let running: Promise<SyncReport> | null = null;
   let followUp: Promise<SyncReport> | null = null;
   let lastStatus: SyncStatus | undefined;
+  let saveDueAt = 0;
+  /**
+   * What stopped the last save, so the syncs that only read until the next
+   * one don't hide it. A missing permission outlasts saves that got no
+   * verdict too: only the host taking or refusing one says it changed.
+   */
+  let saveBlocked: SyncResult["blocked"];
+  let refusalDetail: string | undefined;
   let busyRetry: ReturnType<typeof setTimeout> | undefined;
   let backoff: {
     step: number;
@@ -98,18 +125,32 @@ export function synchronizedRuntime(
         void Promise.resolve(listener(status)).catch(() => {});
       } catch {}
   };
-  async function coordinate(): Promise<SyncReport> {
+  const reportOf = (read: boolean): SyncReport => ({
+    read,
+    unreadable: engine?.unreadable() ?? 0,
+  });
+  async function coordinate(save: boolean): Promise<SyncReport> {
     if (!engine) {
       const transport = await connect();
       if (stopped) {
         transport.stop?.();
-        return { read: false };
+        return reportOf(false);
       }
       engine = new VaultSyncEngine(session, transport);
     }
-    const result = await engine.sync();
-    const report = { read: result.read };
+    const result = await engine.sync(save);
+    if (result.blocked === "offline" && result.retryAfter)
+      saveDueAt = Date.now() + result.retryAfter * 1000;
+    else if (result.uploaded) saveDueAt = Date.now() + SAVE_INTERVAL_MS;
+    const report = reportOf(result.read);
     if (stopped) return report;
+    const verdict = !["connection", "offline", "busy"].includes(
+      result.blocked ?? "",
+    );
+    if (save && (verdict || saveBlocked !== "reconnect")) {
+      saveBlocked = result.blocked;
+      refusalDetail = result.detail;
+    }
     if (result.blocked === "busy") {
       busyRetry = setTimeout(() => {
         busyRetry = undefined;
@@ -123,41 +164,60 @@ export function synchronizedRuntime(
       const step = backoff
         ? Math.min(backoff.step + 1, SYNC_BACKOFF_MS.length - 1)
         : 0;
-      const until = Date.now() + SYNC_BACKOFF_MS[step];
+      const until =
+        Date.now() +
+        Math.max(SYNC_BACKOFF_MS[step], (result.retryAfter ?? 0) * 1000);
       backoff = {
         step,
         until,
         refusal,
         status: syncBackoffStatus(refusal, until),
       };
+      saveDueAt = until;
       publish(backoff.status);
       return report;
     }
-    if (!result.blocked) backoff = null;
+    if (!result.blocked && save) backoff = null;
     const pending = await session.database.outbox.count();
-    publish(syncStatus(result.blocked, pending));
+    const waiting = pending ? saveBlocked : undefined;
+    publish(
+      syncStatus(
+        waiting === "reconnect" ? waiting : (result.blocked ?? waiting),
+        pending,
+      ),
+    );
     return report;
   }
-  function synchronize(): Promise<SyncReport> {
-    if (stopped) return Promise.resolve({ read: false });
+  function synchronize(save = true): Promise<SyncReport> {
+    if (stopped) return Promise.resolve(reportOf(false));
     if (running) return running;
     clearTimeout(busyRetry);
     busyRetry = undefined;
-    running = coordinate()
+    running = coordinate(save)
       .catch(async (error) => {
         if (error instanceof VaultAccessError) await lockOut();
-        else publish(SYNC_PENDING);
-        return { read: false };
+        else if (lastStatus !== SYNC_RECONNECT_REQUIRED) publish(SYNC_PENDING);
+        return reportOf(false);
       })
       .finally(() => {
         running = null;
       });
     return running;
   }
-  function synchronizeWhenDue() {
+  /** A sync already running may only be reading, or may have captured the outbox before the latest edits, so this saves once more after it, shared by every caller meanwhile. */
+  function saveAfterRunning(): Promise<SyncReport> {
+    const next = () => {
+      followUp = null;
+      return synchronize();
+    };
+    followUp ??= (running ?? Promise.resolve()).then(next, next);
+    return followUp;
+  }
+  function synchronizeWhenDue(leaving = false) {
     if (busyRetry !== undefined) return;
     if (backoff && Date.now() < backoff.until) publish(backoff.status);
-    else void synchronize();
+    else if (leaving && running) void saveAfterRunning();
+    else void synchronize(leaving || Date.now() >= saveDueAt);
   }
   const unsubscribe = session.database.subscribe("outbox", () => {
     void (running ?? Promise.resolve())
@@ -175,10 +235,10 @@ export function synchronizedRuntime(
       })
       .catch(() => {});
   });
-  const interval = setInterval(synchronizeWhenDue, SYNC_INTERVAL_MS);
+  const interval = setInterval(() => synchronizeWhenDue(), SYNC_INTERVAL_MS);
   void synchronize();
   const flushOnHide = () => {
-    if (document.visibilityState === "hidden") synchronizeWhenDue();
+    if (document.visibilityState === "hidden") synchronizeWhenDue(true);
   };
   // biome-ignore lint/plugin: Browser lifecycle capability is absent during unit tests.
   if (typeof document !== "undefined")
@@ -231,21 +291,15 @@ export function synchronizedRuntime(
       };
     },
     /**
-     * Syncs now. A sync already running may have captured the outbox before
-     * the caller's latest saves, so this waits for one more run after it,
-     * shared by every call made meanwhile, and reports that run.
+     * Syncs and saves now, whatever `SAVE_INTERVAL_MS` says, and reports the
+     * run that holds the caller's latest edits (`saveAfterRunning`).
      */
     sync() {
       backoff = null;
-      if (!running) return synchronize();
-      const next = () => {
-        followUp = null;
-        return synchronize();
-      };
-      followUp ??= running.then(next, next);
-      return followUp;
+      return running ? saveAfterRunning() : synchronize();
     },
     unreadable: () => engine?.unreadable() ?? 0,
+    refusalDetail: () => refusalDetail,
     lock: stop,
     async settled() {
       await running;

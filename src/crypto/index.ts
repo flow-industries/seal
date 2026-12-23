@@ -32,21 +32,8 @@ const strictUtf8 = new TextDecoder("utf-8", { fatal: true });
 export function parseEnvelope(bytes: Uint8Array): Envelope {
   return envelopeSchema.parse(JSON.parse(strictUtf8.decode(bytes)));
 }
-export interface WrappedVaultKey {
-  version: 1;
-  salt: string;
-  envelope: Envelope;
-}
-/** Wraps one epoch's vault key, so it stops opening the vault at its first rotation. */
-export interface RecoveryFile {
-  format: "flow-note-recovery";
-  version: 1;
-  context: CryptoContext;
-  bearer: string;
-  wrapped: WrappedVaultKey;
-}
 /** The seed of a `recovery` admin recipient; it opens its own slot in every epoch until that recipient is revoked. */
-export interface RecoveryFileV2 {
+export interface RecoveryFile {
   format: "flow-note-recovery";
   version: 2;
   did: string;
@@ -159,98 +146,11 @@ export const decrypt = (
   key: Uint8Array,
   context: CryptoContext,
 ) => open(envelope, key, context, "item");
-async function wrappingKey(
-  secret: Uint8Array,
-  salt: Uint8Array,
-  context: CryptoContext,
-  purpose: string,
-): Promise<Uint8Array> {
-  keyCheck(secret);
-  if (salt.length !== 32) throw new Error("Invalid wrapping salt");
-  const material = await crypto.subtle.importKey(
-    "raw",
-    new Uint8Array(secret),
-    "HKDF",
-    false,
-    ["deriveBits"],
-  );
-  return new Uint8Array(
-    await crypto.subtle.deriveBits(
-      {
-        name: "HKDF",
-        hash: "SHA-256",
-        salt: new Uint8Array(salt),
-        info: new Uint8Array(associatedData(context, purpose)),
-      },
-      material,
-      256,
-    ),
-  );
-}
-async function wrap(
-  key: Uint8Array,
-  secret: Uint8Array,
-  context: CryptoContext,
-  purpose: string,
-): Promise<WrappedVaultKey> {
-  await ready;
-  keyCheck(key);
-  const salt = sodium.randombytes_buf(32);
-  const derived = await wrappingKey(secret, salt, context, purpose);
-  try {
-    return {
-      version: 1,
-      salt: encode(salt),
-      envelope: await seal(key, derived, context, purpose),
-    };
-  } finally {
-    sodium.memzero(derived);
-  }
-}
-async function unwrap(
-  wrapped: WrappedVaultKey,
-  secret: Uint8Array,
-  context: CryptoContext,
-  purpose: string,
-): Promise<Uint8Array> {
-  await ready;
-  if (wrapped.version !== 1) throw new Error("Unsupported wrapping version");
-  const derived = await wrappingKey(
-    secret,
-    decode(wrapped.salt),
-    context,
-    purpose,
-  );
-  try {
-    const key = await open(wrapped.envelope, derived, context, purpose);
-    keyCheck(key);
-    return key;
-  } finally {
-    sodium.memzero(derived);
-  }
-}
-export async function createRecoveryFile(
-  key: Uint8Array,
-  context: CryptoContext,
-): Promise<RecoveryFile> {
-  const bearer = await createVaultKey();
-  try {
-    return {
-      format: "flow-note-recovery",
-      version: 1,
-      context: structuredClone(context),
-      bearer: encode(bearer),
-      wrapped: await wrap(key, bearer, context, "recovery-wrap"),
-    };
-  } finally {
-    sodium.memzero(bearer);
-  }
-}
 /** A new recovery seed and the file that carries it; the caller wipes the seed once its recipient is derived. */
 export async function createRecoverySeed(
   did: string,
   vault: string,
-): Promise<{ seed: Uint8Array; file: RecoveryFileV2 }> {
+): Promise<{ seed: Uint8Array; file: RecoveryFile }> {
   const seed = await createVaultKey();
   return {
     seed,
@@ -264,30 +164,9 @@ export async function createRecoverySeed(
   };
 }
 /** The caller wipes the returned seed. */
-export async function recoverySeed(file: RecoveryFileV2): Promise<Uint8Array> {
+export async function recoverySeed(file: RecoveryFile): Promise<Uint8Array> {
   await ready;
   const seed = decode(file.seed);
   keyCheck(seed);
   return seed;
-}
-export async function recoverVaultKey(
-  file: RecoveryFile,
-  expectedContext: CryptoContext,
-): Promise<Uint8Array> {
-  await ready;
-  if (
-    file.format !== "flow-note-recovery" ||
-    file.version !== 1 ||
-    !sodium.memcmp(
-      associatedData(file.context, "recovery-wrap"),
-      associatedData(expectedContext, "recovery-wrap"),
-    )
-  )
-    throw new Error("Recovery identity mismatch");
-  const bearer = decode(file.bearer);
-  try {
-    return await unwrap(file.wrapped, bearer, expectedContext, "recovery-wrap");
-  } finally {
-    sodium.memzero(bearer);
-  }
 }

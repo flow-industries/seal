@@ -2,25 +2,27 @@
 
 This file provides guidance to agents working with code in this repository.
 
-`@flow-industries/seal` is the end-to-end encrypted vault core behind NOTE (note.flow.talk): the container and journal format, access slots and signed access statements, pins, the vault session and its carry rules, the sync transport, and the device client. It has no DOM, editor, renderer or UI. Read `README.md` for the security model.
+`@flow-industries/seal` is the end-to-end encrypted vault core behind NOTE (note.flow.talk): the container and journal format, access slots and signed access statements, pins, the vault session and its carry rules, the sync transport, the client for NOTE's server and the account's own, and the device client. It has no DOM, editor, renderer or UI. Read `README.md` for the security model.
 
 ## Layout
 
-`src/index.ts` is the device client's entry and `src/testing/` the in-memory Flow ID kit: these two are the only supported API, held by semver. Every module is also reachable as `@flow-industries/seal/internal/<path>` for NOTE alone, with no semver promise; `src/` mirrors the tree NOTE consumes. A session's preview planner and search index are injected (`SessionServices`), never imported: nothing under `src/` may reach Babel, MDX, CodeMirror, React or a worker. `bun run size` fails if the device bundle does.
+`src/index.ts` is the device client's entry and `src/testing/` the in-memory NOTE kit: these two are the only supported API, held by semver. Every module is also reachable as `@flow-industries/seal/internal/<path>` for NOTE alone, with no semver promise; `src/` mirrors the tree NOTE consumes. A session's preview planner and search index are injected (`SessionServices`), never imported: nothing under `src/` may reach Babel, MDX, CodeMirror, React or a worker. `bun run size` fails if the device bundle does.
 
 Imports are relative with a `.ts` extension; `tsc` rewrites them to `.js` in `dist/`.
 
 ## Frozen formats
 
-Every byte a vault stores is frozen: the record and item schemas, container and journal framing, every `flow-note/…` domain-separation string, salt derivation, signing message, recipient-id derivation and the slot count. Production vaults depend on them. Never edit one in place; a new format gets a new version, and its reader ships before any writer. `tests/note-written-vault.test.ts` and its fixture hold a vault NOTE's own code wrote, and the container and unlock tests carry further golden vectors. If a change breaks one of them, the change is wrong, not the test.
+Every byte a vault stores is frozen: the record and item schemas, container and journal framing, every `flow-note/…` domain-separation string, salt derivation, signing message, recipient-id derivation and the slot count. Production vaults depend on them. Never edit one in place; a new format gets a new version, and its reader ships before any writer. `tests/note-written-vault.test.ts` and its fixture hold a vault NOTE's own code wrote, and the container tests carry further golden vectors. If a change breaks one of them, the change is wrong, not the test.
 
-The link code (device secret and passkey pairing code) is the one golden that isn't a vault format: no vault stores it, and its handoff is read only within the link's ten-minute window. It may change only in a new minor version that says so (0.2.0 moved it from twelve digits to eight symbols that never take a Flow ID user code's shape; 0.3.0 did the same for passkey pairing codes). Outside such a version, a broken link-code golden means the change is wrong, as with every other golden.
+The link code (the device secret) is the one golden that isn't a vault format: no vault stores it, and its handoff is read only within the link's ten-minute window. It may change only in a new minor version that says so (0.2.0 moved it from twelve digits to eight symbols that never take a user code's shape). Outside such a version, a broken link-code golden means the change is wrong, as with every other golden.
 
 ## Security rules
 
 - Never serialize keys, seeds, PRF output, recovery material or plaintext into logs, errors, URLs or telemetry.
 - A write never signs code it didn't type, and the device client never exposes raw entries, keys or a signer.
 - A device never trusts on first use: it starts from the pin its approving admin handed it.
+- Nothing public becomes key material: no OAuth or device token, DID or other identifier. No request to a server carries a key, a seed or plaintext.
+- The vault is read from the account's own server without credentials. Only an explicit `RecordNotFound` means there is no vault; every other failure throws, so an outage never starts a new one.
 - Only a passkey or recovery admin signs a change to who has access.
 
 ## Code style

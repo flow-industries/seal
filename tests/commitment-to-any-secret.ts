@@ -3,7 +3,7 @@ import type { CommittedRequest } from "../src/crypto/link.ts";
 
 /**
  * A link commitment laid out exactly as `linkCommitment` lays one out, but
- * for any secret at all: what a dishonest Flow ID can register, since it
+ * for any secret at all: what a dishonest server can register, since it
  * needs no permission from `src/` to run Argon2id.
  */
 export async function commitmentToAnySecret(

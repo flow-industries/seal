@@ -1,35 +1,32 @@
 /**
  * The device client: link a plugin or agent to a vault through the browser,
- * then open it as a local session that syncs over Flow ID's device token.
+ * then open it as a local session that reads from the account's host and
+ * saves through NOTE.
  * `@flow-industries/seal/testing` runs a link without a server; the
  * `internal/*` subpaths are the app's, with no stability promise.
  */
-export type {
-  NoteDeviceCredentialStore,
-  NoteDeviceCredentials,
-  NoteDeviceFetch,
-  NoteDeviceKind,
-} from "@flow-industries/id";
 export {
   AccessRemovedError,
   type NoteView,
   parseSyncBackoff,
   RelinkRequiredError,
   type StrandedEdits,
-  SYNC_AUTHORIZATION_REQUIRED,
   SYNC_BLOCKED,
   SYNC_BUSY,
   SYNC_CONNECTION_FAILED,
+  SYNC_HOST_SIZE,
   SYNC_LOCKED,
   SYNC_PENDING,
   SYNC_QUOTA_REACHED,
   SYNC_RATE_LIMITED,
+  SYNC_RECONNECT_REQUIRED,
   SYNC_TOO_LARGE,
   SYNCED,
   type SyncListener,
   type SyncReport,
   type SyncStatus,
   UnlockError,
+  VaultMissingError,
 } from "./app/runtime.ts";
 export type { EntryRunner, RevisionOrigin } from "./crypto/authorship.ts";
 export {
@@ -43,7 +40,7 @@ export {
   type DeviceVault,
   deleteDeviceStorage,
   handedCheckpoint,
-  INVALID_NOTE_ORIGIN,
+  INVALID_NOTE_HOST,
   LINK_EXPIRED,
   LINK_UNVERIFIED,
   LINK_WINDOW_MS,
@@ -53,8 +50,18 @@ export {
   NoteChangedError,
   openDeviceVault,
   PUBLISH_WAIT_MS,
+  unlinkDevice,
   type WriteOptions,
 } from "./device/client.ts";
+export {
+  type DeviceCredentialStore,
+  type DeviceCredentials,
+  type DeviceKind,
+  NOTE_HOST,
+  NoteError,
+  type NoteErrorCode,
+  type NoteFetch,
+} from "./note/types.ts";
 export {
   type TransientFailure,
   transientFailure,

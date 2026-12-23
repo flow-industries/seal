@@ -8,8 +8,15 @@ import { expect, spyOn, test } from "bun:test";
 import { planPreviewAssets } from "../../tests/preview-planner.ts";
 import { createSearchIndex } from "../../tests/search-index.ts";
 import { createVaultKey } from "../crypto/index.ts";
+import { SyncFailure } from "../sync/records.ts";
+import { VaultSyncEngine } from "../sync/vault-engine.ts";
+import type {
+  VaultSnapshot,
+  VaultSnapshotTransport,
+} from "../sync/vault-snapshot.ts";
 import type { VaultItem } from "./model.ts";
 import {
+  ChangedElsewhereError,
   createSession as openSession,
   type SessionOptions,
   VaultSession,
@@ -19,7 +26,7 @@ import {
 const createSession = (options: SessionOptions) =>
   openSession({ planPreviewAssets, createSearchIndex, ...options });
 
-import type { StoredRevision } from "./storage.ts";
+import { type StoredRevision, VaultDatabase } from "./storage.ts";
 
 test("same-path edits and preview refreshes reuse unrelated encrypted payloads", async () => {
   const session = createSession({
@@ -280,6 +287,46 @@ test("restore creates new identity and atomically consumes original trash", asyn
   expect(await session.open(restored)).toBe("restored source");
   expect(await session.listTrash()).toHaveLength(0);
   await expect(session.restore(id)).rejects.toThrow("recoverable");
+  session.lock();
+});
+test("an in-place restore returns to its folder while it has room, and to the top otherwise", async () => {
+  const session = createSession({
+    owner: "did:plc:restore-in-place",
+    vault: crypto.randomUUID(),
+    key: await createVaultKey(),
+  });
+  const pathOf = async (id: string) =>
+    (await session.listNotes()).find((note) => note.id === id)?.path;
+  await session.create("README.md");
+  const id = await session.create("Projects/README.md");
+  await session.save(id, "[[Notes]] and ![](diagram.png)");
+  await session.create("Projects/Notes.md");
+  await session.create("Notes.md");
+  await session.remove(id);
+  const back = await session.restore(id, undefined, true);
+  expect(await pathOf(back)).toBe("Projects/README.md");
+  expect(await session.open(back)).toBe("[[Notes]] and ![](diagram.png)");
+
+  await session.remove(back);
+  await session.create("Projects/README.md");
+  await expect(session.restore(back, undefined, true)).rejects.toThrow(
+    "collision",
+  );
+  session.lock();
+});
+test("an in-place restore falls back to the top when its folder is taken", async () => {
+  const session = createSession({
+    owner: "did:plc:restore-fallback",
+    vault: crypto.randomUUID(),
+    key: await createVaultKey(),
+  });
+  const id = await session.create("Projects/Plan.md");
+  await session.remove(id);
+  await session.create("Projects/Plan.md");
+  const back = await session.restore(id, undefined, true);
+  expect(
+    (await session.listNotes()).find((note) => note.id === back)?.path,
+  ).toBe("Plan.md");
   session.lock();
 });
 test("preview capability includes only referenced tokenized current-note media", async () => {
@@ -888,5 +935,541 @@ test("a session without a planner or an index refuses previews and searches befo
   } finally {
     session.lock();
     await session.database.delete();
+  }
+});
+
+/** Two devices holding one vault, each in its own database, syncing through one PDS. */
+async function twoDevices() {
+  const owner = "did:plc:two-devices";
+  const vault = crypto.randomUUID();
+  const key = await createVaultKey();
+  const phone = createSession({ owner, vault, key });
+  const laptop = createSession({ owner, vault, key });
+  Object.defineProperty(laptop, "database", {
+    value: new VaultDatabase(owner, `${vault}-laptop`),
+  });
+  let snapshot: VaultSnapshot | null = null;
+  let writes = 0;
+  const pds: VaultSnapshotTransport = {
+    version: 2,
+    readSnapshot: async () => structuredClone(snapshot),
+    async writeSnapshot(entries, expectedCid) {
+      if ((snapshot?.cid ?? null) !== expectedCid)
+        throw new SyncFailure("conflict", "CAS");
+      snapshot = { cid: `pds-${++writes}`, entries: structuredClone(entries) };
+      return { cid: snapshot.cid };
+    },
+  };
+  const engines = new Map([
+    [phone, new VaultSyncEngine(phone, pds)],
+    [laptop, new VaultSyncEngine(laptop, pds)],
+  ]);
+  return {
+    phone,
+    laptop,
+    /** Syncs each session in turn, so an edit made on the first reaches the last. */
+    async sync(...sessions: VaultSession[]) {
+      for (const session of sessions) await engines.get(session)?.sync();
+    },
+    async close() {
+      for (const [session, engine] of engines) {
+        engine.stop();
+        session.lock();
+        await session.database.delete();
+      }
+    },
+  };
+}
+/** The revision the editor would show for `id`, which its next save names as its base. */
+async function shownBase(session: VaultSession, id: string) {
+  const note = (await session.readView()).notes.find((item) => item.id === id);
+  if (!note?.revision || !note.digest) throw new Error("Missing note");
+  return { revision: note.revision, digest: note.digest };
+}
+async function sources(session: VaultSession) {
+  return Object.fromEntries(
+    (await session.readView()).notes.map((note) => [note.path, note.source]),
+  );
+}
+
+test("a save typed on a view another device's synced edit replaced keeps both: the synced text stays, the typed text becomes a conflict copy", async () => {
+  const { phone, laptop, sync, close } = await twoDevices();
+  try {
+    const id = crypto.randomUUID();
+    await phone.saveNote(id, "Projects/Plan.md", "# Plan\n");
+    await sync(phone, laptop);
+    const typedOn = await shownBase(phone, id);
+    await laptop.saveNote(
+      id,
+      "Projects/Plan.md",
+      "# Plan\n\nFrom the laptop\n",
+      undefined,
+      await shownBase(laptop, id),
+    );
+    await sync(laptop, phone);
+    expect(await phone.open(id)).toBe("# Plan\n\nFrom the laptop\n");
+
+    const { kept } = await phone.saveNote(
+      id,
+      "Projects/Plan.md",
+      "# Plan\n\nTyped on the phone\n",
+      undefined,
+      typedOn,
+    );
+    if (!kept) throw new Error("The typed text replaced the laptop's edit");
+    // Beside the note, so its relative links and imports still resolve.
+    expect(kept.path).toMatch(/^Projects\/Plan conflict [0-9a-f]{8}\.md$/u);
+    expect(kept).toMatchObject(await shownBase(phone, kept.id));
+    expect(await sources(phone)).toEqual({
+      "Projects/Plan.md": "# Plan\n\nFrom the laptop\n",
+      [kept.path]: "# Plan\n\nTyped on the phone\n",
+    });
+    await sync(phone, laptop);
+    expect(await sources(laptop)).toEqual(await sources(phone));
+  } finally {
+    await close();
+  }
+});
+
+test("a save on the current base, or typed ahead of a refresh on this session's own writes, still edits the note in place", async () => {
+  const { phone, laptop, sync, close } = await twoDevices();
+  try {
+    const id = crypto.randomUUID();
+    await phone.saveNote(id, "Plan.md", "# Plan\n");
+    await sync(phone, laptop);
+    await laptop.saveNote(
+      id,
+      "Plan.md",
+      "# Plan\n\nFrom the laptop\n",
+      undefined,
+      await shownBase(laptop, id),
+    );
+    await sync(laptop, phone);
+    const refreshed = await shownBase(phone, id);
+    for (const source of ["# Plan\n\nA", "# Plan\n\nAb", "# Plan\n\nAbc"])
+      expect(
+        await phone.saveNote(id, "Plan.md", source, undefined, refreshed),
+      ).not.toHaveProperty("kept");
+    expect(await sources(phone)).toEqual({ "Plan.md": "# Plan\n\nAbc" });
+    // A save that names no base, as preferences and imports do, is unchanged too.
+    expect(await phone.saveNote(id, "Plan.md", "# Unbased")).not.toHaveProperty(
+      "kept",
+    );
+    expect(await sources(phone)).toEqual({ "Plan.md": "# Unbased" });
+  } finally {
+    await close();
+  }
+});
+
+test("another tab's edit to the shared database is kept from a save typed on the older view", async () => {
+  const options = {
+    owner: "did:plc:keep-both-tabs",
+    vault: crypto.randomUUID(),
+    key: await createVaultKey(),
+  };
+  const first = createSession(options);
+  const second = createSession(options);
+  try {
+    const id = crypto.randomUUID();
+    await first.saveNote(id, "Tabs.md", "baseline");
+    const typedOn = await shownBase(first, id);
+    await second.saveNote(
+      id,
+      "Tabs.md",
+      "from the other tab",
+      undefined,
+      await shownBase(second, id),
+    );
+    const { kept } = await first.saveNote(
+      id,
+      "Tabs.md",
+      "typed in this tab",
+      undefined,
+      typedOn,
+    );
+    if (!kept) throw new Error("The typed text replaced the other tab's edit");
+    expect(await sources(first)).toEqual({
+      "Tabs.md": "from the other tab",
+      [kept.path]: "typed in this tab",
+    });
+  } finally {
+    first.lock();
+    second.lock();
+    await first.database.delete();
+  }
+});
+
+test("a conflict copy that fails to write changes nothing, and the retried save keeps exactly one copy", async () => {
+  const { phone, laptop, sync, close } = await twoDevices();
+  try {
+    const id = crypto.randomUUID();
+    await phone.saveNote(id, "Plan.md", "# Plan\n");
+    await sync(phone, laptop);
+    const typedOn = await shownBase(phone, id);
+    await laptop.saveNote(
+      id,
+      "Plan.md",
+      "from the laptop",
+      undefined,
+      await shownBase(laptop, id),
+    );
+    await sync(laptop, phone);
+    const items = await phone.database.items.toArray();
+    const write = spyOn(phone.database, "save").mockImplementationOnce(
+      async () => {
+        throw new Error("Injected storage failure");
+      },
+    );
+    await expect(
+      phone.saveNote(id, "Plan.md", "typed on the phone", undefined, typedOn),
+    ).rejects.toThrow("Injected storage failure");
+    write.mockRestore();
+    expect(await phone.database.items.toArray()).toEqual(items);
+    expect(await phone.database.outbox.count()).toBe(0);
+    const { kept } = await phone.saveNote(
+      id,
+      "Plan.md",
+      "typed on the phone",
+      undefined,
+      typedOn,
+    );
+    if (!kept) throw new Error("The retried save replaced the laptop's edit");
+    expect(await sources(phone)).toEqual({
+      "Plan.md": "from the laptop",
+      [kept.path]: "typed on the phone",
+    });
+  } finally {
+    await close();
+  }
+});
+
+test("renames racing a conflict converge: the note keeps the other device's path, and a rename alone takes the typing", async () => {
+  const { phone, laptop, sync, close } = await twoDevices();
+  try {
+    const id = crypto.randomUUID();
+    await phone.saveNote(id, "Plan.md", "# Plan\n");
+    await sync(phone, laptop);
+    const typedOn = await shownBase(phone, id);
+    await laptop.rename(id, "Archive/Plan v2.md");
+    await laptop.saveNote(
+      id,
+      "Archive/Plan v2.md",
+      "moved and edited",
+      undefined,
+      await shownBase(laptop, id),
+    );
+    await sync(laptop, phone);
+    const { kept } = await phone.saveNote(
+      id,
+      "Plan.md",
+      "typed at the old path",
+      undefined,
+      typedOn,
+    );
+    if (!kept) throw new Error("The typed text replaced the laptop's edit");
+    expect(kept.path).toMatch(/^Plan conflict [0-9a-f]{8}\.md$/u);
+    expect(await sources(phone)).toEqual({
+      "Archive/Plan v2.md": "moved and edited",
+      [kept.path]: "typed at the old path",
+    });
+    await sync(phone, laptop);
+    expect(await sources(laptop)).toEqual(await sources(phone));
+
+    const moved = await shownBase(phone, id);
+    await laptop.rename(id, "Archive/Plan v3.md");
+    await sync(laptop, phone);
+    expect(
+      await phone.saveNote(
+        id,
+        "Archive/Plan v2.md",
+        "typed after the move",
+        undefined,
+        moved,
+      ),
+    ).not.toHaveProperty("kept");
+    expect(await sources(phone)).toEqual({
+      "Archive/Plan v3.md": "typed after the move",
+      [kept.path]: "typed at the old path",
+    });
+    await sync(phone, laptop);
+    expect(await sources(laptop)).toEqual(await sources(phone));
+  } finally {
+    await close();
+  }
+});
+
+test("a conflict copy never takes a path already in use", async () => {
+  const { phone, laptop, sync, close } = await twoDevices();
+  try {
+    const id = crypto.randomUUID();
+    await phone.saveNote(id, "Plan.md", "# Plan\n");
+    await phone.saveNote(
+      crypto.randomUUID(),
+      "Plan conflict 00000000.md",
+      "already here",
+    );
+    await sync(phone, laptop);
+    const typedOn = await shownBase(phone, id);
+    await laptop.saveNote(
+      id,
+      "Plan.md",
+      "from the laptop",
+      undefined,
+      await shownBase(laptop, id),
+    );
+    await sync(laptop, phone);
+    const zero = "00000000-0000-4000-8000-000000000000";
+    const random = crypto.randomUUID.bind(crypto);
+    let calls = 0;
+    const ids = spyOn(crypto, "randomUUID").mockImplementation(() =>
+      ++calls <= 2 ? zero : random(),
+    );
+    const { kept } = await phone
+      .saveNote(id, "Plan.md", "typed on the phone", undefined, typedOn)
+      .finally(() => ids.mockRestore());
+    if (!kept) throw new Error("The typed text replaced the laptop's edit");
+    expect(kept.path).not.toBe("Plan conflict 00000000.md");
+    expect(await sources(phone)).toEqual({
+      "Plan.md": "from the laptop",
+      "Plan conflict 00000000.md": "already here",
+      [kept.path]: "typed on the phone",
+    });
+  } finally {
+    await close();
+  }
+});
+
+test("typing on a note another device trashed or deleted is kept as a copy, named as sync names one", async () => {
+  const { phone, laptop, sync, close } = await twoDevices();
+  try {
+    const trashed = crypto.randomUUID();
+    const deleted = crypto.randomUUID();
+    await phone.saveNote(trashed, "Trashed.md", "# Trashed\n");
+    await phone.saveNote(deleted, "Deleted.md", "# Deleted\n");
+    await sync(phone, laptop);
+    const trashedView = await shownBase(phone, trashed);
+    const deletedView = await shownBase(phone, deleted);
+    await laptop.remove(trashed);
+    await laptop.permanentRemove(deleted);
+    await sync(laptop, phone);
+    const { kept: fromTrash } = await phone.saveNote(
+      trashed,
+      "Trashed.md",
+      "# Trashed\n\ntyped",
+      undefined,
+      trashedView,
+    );
+    const { kept: fromDeleted } = await phone.saveNote(
+      deleted,
+      "Deleted.md",
+      "# Deleted\n\ntyped",
+      undefined,
+      deletedView,
+    );
+    expect(fromTrash).toMatchObject({ removed: "trashed" });
+    expect(fromTrash?.path).toMatch(/^Trashed conflict [0-9a-f]{8}\.md$/u);
+    expect(fromDeleted).toMatchObject({ removed: "deleted" });
+    expect(fromDeleted?.path).toMatch(
+      /^Deleted recovered draft [0-9a-f]{8}\.md$/u,
+    );
+    // Sync already kept the phone's own copy of the deleted note as a recovered draft; the typing is kept beside it.
+    const kept = await sources(phone);
+    expect(kept[fromTrash?.path ?? ""]).toBe("# Trashed\n\ntyped");
+    expect(kept[fromDeleted?.path ?? ""]).toBe("# Deleted\n\ntyped");
+    expect(kept["Trashed.md"]).toBeUndefined();
+    expect(kept["Deleted.md"]).toBeUndefined();
+    // Nothing typed on the trashed view leaves it trashed.
+    expect(
+      await phone.saveNote(
+        trashed,
+        "Trashed.md",
+        "# Trashed\n",
+        undefined,
+        trashedView,
+      ),
+    ).not.toHaveProperty("kept");
+  } finally {
+    await close();
+  }
+});
+
+test("text equal to what another device trashed is never copied: it stays restorable from the trash", async () => {
+  const { phone, laptop, sync, close } = await twoDevices();
+  try {
+    const id = crypto.randomUUID();
+    await phone.saveNote(id, "Plan.md", "# Plan\n");
+    await sync(phone, laptop);
+    const typedOn = await shownBase(phone, id);
+    await laptop.saveNote(
+      id,
+      "Plan.md",
+      "the laptop's text",
+      undefined,
+      await shownBase(laptop, id),
+    );
+    await laptop.remove(id);
+    await sync(laptop, phone);
+    expect(
+      await phone.saveNote(
+        id,
+        "Plan.md",
+        "the laptop's text",
+        undefined,
+        typedOn,
+      ),
+    ).not.toHaveProperty("kept");
+    expect(await sources(phone)).toEqual({});
+  } finally {
+    await close();
+  }
+});
+
+test("a move asked for on a view another device replaced throws and changes nothing; typing sent with it is kept beside", async () => {
+  const { phone, laptop, sync, close } = await twoDevices();
+  try {
+    const id = crypto.randomUUID();
+    await phone.saveNote(id, "Projects/Plan.md", "# Plan\n");
+    await sync(phone, laptop);
+    const typedOn = await shownBase(phone, id);
+    await laptop.saveNote(
+      id,
+      "Projects/Plan.md",
+      "from the laptop",
+      undefined,
+      await shownBase(laptop, id),
+    );
+    await sync(laptop, phone);
+    for (const source of ["# Plan\n", "from the laptop"])
+      await expect(
+        phone.saveNote(id, "Archive/Plan.md", source, undefined, typedOn),
+      ).rejects.toBeInstanceOf(ChangedElsewhereError);
+    expect(await sources(phone)).toEqual({
+      "Projects/Plan.md": "from the laptop",
+    });
+    const { kept } = await phone.saveNote(
+      id,
+      "Archive/Plan.md",
+      "moved and typed",
+      undefined,
+      typedOn,
+    );
+    if (!kept) throw new Error("The typing replaced the laptop's edit");
+    expect(await sources(phone)).toEqual({
+      "Projects/Plan.md": "from the laptop",
+      [kept.path]: "moved and typed",
+    });
+    // A rename alone elsewhere: the move asked for on the old view still isn't applied.
+    const moved = await shownBase(phone, id);
+    await laptop.rename(id, "Projects/Plan v2.md");
+    await sync(laptop, phone);
+    await expect(
+      phone.saveNote(
+        id,
+        "Archive/Plan.md",
+        "from the laptop",
+        undefined,
+        moved,
+      ),
+    ).rejects.toBeInstanceOf(ChangedElsewhereError);
+    expect((await sources(phone))["Projects/Plan v2.md"]).toBe(
+      "from the laptop",
+    );
+  } finally {
+    await close();
+  }
+});
+
+test("sync keeps a pending edit that meets another device's change beside its note, and the next save typed on that view names that copy too", async () => {
+  const { phone, laptop, sync, close } = await twoDevices();
+  try {
+    const id = crypto.randomUUID();
+    await phone.saveNote(id, "Projects/Plan.md", "# Plan\n");
+    await sync(phone, laptop);
+    const laptopView = await shownBase(laptop, id);
+    await laptop.saveNote(
+      id,
+      "Projects/Plan.md",
+      "laptop",
+      undefined,
+      laptopView,
+    );
+    await laptop.saveNote(
+      id,
+      "Projects/Plan.md",
+      "laptop, twice",
+      undefined,
+      await shownBase(laptop, id),
+    );
+    await sync(laptop);
+    await phone.saveNote(
+      id,
+      "Projects/Plan.md",
+      "phone, unsynced",
+      undefined,
+      await shownBase(phone, id),
+    );
+    const typedOn = await shownBase(phone, id);
+    await sync(phone);
+    const bySync = Object.entries(await sources(phone)).find(
+      ([, source]) => source === "phone, unsynced",
+    )?.[0];
+    expect(bySync).toMatch(/^Projects\/Plan conflict [0-9a-f]{8}\.md$/u);
+    const { kept } = await phone.saveNote(
+      id,
+      "Projects/Plan.md",
+      "phone, unsynced and typed on",
+      undefined,
+      typedOn,
+    );
+    expect(kept?.earlier?.path).toBe(bySync);
+    expect(kept?.path).toMatch(/^Projects\/Plan conflict [0-9a-f]{8}\.md$/u);
+    expect(kept?.path).not.toBe(bySync);
+  } finally {
+    await close();
+  }
+});
+
+test("a save on a view pruned from history keeps the other device's text, and the typing beside it", async () => {
+  const { phone, laptop, sync, close } = await twoDevices();
+  try {
+    const id = crypto.randomUUID();
+    await phone.saveNote(id, "Plan.md", "# Plan\n");
+    await sync(phone, laptop);
+    const typedOn = await shownBase(phone, id);
+    for (let edit = 0; edit <= 30; edit++) {
+      await laptop.saveNote(
+        id,
+        "Plan.md",
+        `laptop ${edit}`,
+        undefined,
+        await shownBase(laptop, id),
+      );
+      await sync(laptop, phone);
+    }
+    expect(await phone.places(id, typedOn)).toBe(false);
+    const { kept } = await phone.saveNote(
+      id,
+      "Plan.md",
+      "a typed",
+      undefined,
+      typedOn,
+    );
+    if (!kept) throw new Error("The typing replaced the laptop's edit");
+    expect(await sources(phone)).toEqual({
+      "Plan.md": "laptop 30",
+      [kept.path]: "a typed",
+    });
+    // This session's own rows over an unplaced base still save in place.
+    const own = crypto.randomUUID();
+    await phone.saveNote(own, "Own.md", "mine");
+    expect(
+      await phone.saveNote(own, "Own.md", "mine, again", undefined, {
+        revision: "gone",
+        digest: "0".repeat(64),
+      }),
+    ).not.toHaveProperty("kept");
+    expect((await sources(phone))["Own.md"]).toBe("mine, again");
+  } finally {
+    await close();
   }
 });

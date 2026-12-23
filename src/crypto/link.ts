@@ -1,18 +1,18 @@
 import sodium from "libsodium-wrappers-sumo";
-import { deriveSeed } from "./access-v2.ts";
 import {
   type LinkHandoff,
   openSealedToSeed,
   type PinnedAccess,
   type RecipientRef,
-} from "./access-v3.ts";
+} from "./access.ts";
+import { deriveSeed } from "./slots.ts";
 
 const encoder = new TextEncoder();
 const USER_CODE = /^[BCDFGHJKLMNPQRSTVWXZ]{8}$/;
 const CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const CODE_LENGTH = 8;
 const LINK_SECRET = /^[0-9A-HJKMNP-TV-Z]{8}$/;
-/** Every Flow ID user code as `typedPairingCode` reads it: its consonants, with L as 1. */
+/** Every user code as `typedPairingCode` reads it: its consonants, with L as 1. */
 const TYPED_USER_CODE = /^[1BCDFGHJKMNPQRSTVWXZ]{8}$/;
 /**
  * Argon2id cost of the link-secret commitment. Device and tab must agree on it
@@ -41,7 +41,7 @@ async function sha256(...parts: Uint8Array[]): Promise<Uint8Array> {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", joined));
 }
 
-/** A Flow ID user code as typed, with or without its hyphen; null when it can't be one. */
+/** A user code as typed, with or without its hyphen; null when it can't be one. */
 export function normalizeUserCode(input: string): string | null {
   const code = input.replace(/[\s-]/g, "").toUpperCase();
   return USER_CODE.test(code) ? code : null;
@@ -63,42 +63,14 @@ export function codeSymbols(bytes: Uint8Array): string {
 }
 
 /**
- * Whether `code` can be a device secret or a pairing code: eight canonical
- * symbols that no Flow ID user code types as. Flow ID issues the user code,
- * so a code shaped like one is a code it may know, and could commit its own
- * keys to or grind a passkey toward.
+ * Whether `code` can be a device secret: eight canonical symbols that no
+ * user code types as. NOTE's server issues the user code, so a secret shaped
+ * like one is one it may know, and could commit its own keys to.
  */
 export const isLinkSecret = (code: string) =>
   LINK_SECRET.test(code) && !TYPED_USER_CODE.test(code);
 
-/**
- * The code a linking device shows and the approving browser makes the user
- * type. It commits to both public keys, so a key swapped between the device
- * and the browser shows a different code; its 40 bits make grinding a
- * matching key within the code's ten minutes costly. It is the first of the
- * digest's six 5-byte windows that `isLinkSecret` accepts, and the digest is
- * hashed again if none is, so it never reads as a Flow ID user code and every
- * key pair still has one.
- */
-export async function pairingCode(
-  boxPublicKey: string,
-  signPublicKey: string,
-): Promise<string> {
-  await sodium.ready;
-  let digest = await sha256(
-    encoder.encode("flow-note/v3/pairing"),
-    decode(boxPublicKey),
-    decode(signPublicKey),
-  );
-  for (;;) {
-    for (let offset = 0; offset + 5 <= digest.length; offset += 5) {
-      const code = codeSymbols(digest.subarray(offset, offset + 5));
-      if (isLinkSecret(code)) return code;
-    }
-    digest = await sha256(digest);
-  }
-}
-/** A code as shown: `XXXX XXXX`, spaced rather than hyphenated so it never reads as a Flow ID user code. */
+/** A code as shown: `XXXX XXXX`, spaced rather than hyphenated so it never reads as a user code. */
 export const formatPairingCode = (code: string) =>
   code.replace(/^(.{4})(?=.)/, "$1 ");
 /**
@@ -116,7 +88,7 @@ export const typedPairingCode = (input: string) =>
 /**
  * The device secret a linking device shows and the user types into the
  * approving tab: eight random symbols that never leave the device any other
- * way, so Flow ID, which relays everything else, never learns them. A draw
+ * way, so NOTE's server, which relays everything else, never learns them. A draw
  * shaped like a user code (about one in 43) is drawn again, which leaves
  * about 2^39.97 secrets, all equally likely.
  */
@@ -161,11 +133,11 @@ async function commitmentHash(
   );
 }
 /**
- * The slow-hash commitment the device registers at Flow ID: a fresh 16-byte
+ * The slow-hash commitment the device registers at NOTE's server: a fresh 16-byte
  * nonce, then Argon2id of the secret salted with that nonce, the device's
  * kind, label and both public keys. The approving tab recomputes it from the
- * code the user types and what Flow ID returned, so a kind, label or key
- * swapped in between, or a code mistyped, doesn't match; Flow ID can only find
+ * code the user types and what NOTE's server returned, so a kind, label or key
+ * swapped in between, or a code mistyped, doesn't match; NOTE's server can only find
  * the secret behind it by an Argon2id search that starts over with each link.
  */
 export async function linkCommitment(
@@ -212,9 +184,9 @@ export async function matchesLinkCommitment(
   return sodium.memcmp(expected, bytes.subarray(COMMITMENT_NONCE_BYTES));
 }
 /**
- * What a device signs at Flow ID's `authorize` to prove it holds the private
+ * What a device signs at NOTE's `authorize` to prove it holds the private
  * half of `signPublicKey`, so a browser session can't register a device under
- * another device's public keys. Flow ID checks the same bytes.
+ * another device's public keys. NOTE's server checks the same bytes.
  */
 export function deviceAuthorizeMessage(request: {
   kind: string;
@@ -249,7 +221,7 @@ interface LinkContext {
 /**
  * Keyed by the device secret, which only the device and the approving tab
  * hold, the tag shows the device which statement the approving admin
- * published. Flow ID relays the request and the record but never sees the
+ * published. NOTE's server relays the request and the record but never sees the
  * secret, so within the ten minutes the device waits it can't hand a linking
  * device a vault of its own. Past that, only an Argon2id search of
  * the commitment would get it there, which the device's deadline outruns.
