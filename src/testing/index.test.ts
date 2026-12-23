@@ -3,7 +3,7 @@ import type { NoteDeviceCredentials } from "@flow-industries/id";
 import Dexie from "dexie";
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { AccessRemovedError, SYNC_LOCKED } from "../app/runtime.ts";
-import { createSeedRecipient } from "../crypto/access-v3.ts";
+import { createSeedRecipient } from "../crypto/access.ts";
 import { createVaultKey } from "../crypto/index.ts";
 import {
   createDeviceSeed,

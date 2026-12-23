@@ -12,8 +12,8 @@ import {
 import {
   deriveSeed,
   unwrapAccessKey,
-  v2PrfInput,
-} from "../src/crypto/access-v2.ts";
+  prfInput,
+} from "../src/crypto/slots.ts";
 import {
   acceptAccess,
   accessMetadataSchema,
@@ -27,7 +27,7 @@ import {
   seedSigningKey,
   UNTRUSTED_ACCESS,
   vaultRecipientSchema,
-} from "../src/crypto/access-v3.ts";
+} from "../src/crypto/access.ts";
 import { entrySigner } from "../src/crypto/authorship.ts";
 import {
   encryptContainerBase,
@@ -374,7 +374,7 @@ test("a journal over NOTE's entries seals to the same bytes NOTE's code sealed",
 
 test("the PRF input, a legacy passkey's upgrade and a passkey request derive as NOTE derived them", async () => {
   const { prf } = await material();
-  expect(await v2PrfInput()).toEqual(decode(golden.prfInput));
+  expect(await prfInput()).toEqual(decode(golden.prfInput));
 
   const context = { did, vault, epoch };
   const admin = await passkeyAdmin(prf, credentialId, did);

@@ -7,7 +7,7 @@ import {
   createAccessRecipient,
   deriveSeed,
   passkeySeed,
-} from "./access-v2.ts";
+} from "./slots.ts";
 import {
   type AccessContext,
   type AccessMetadata,
@@ -23,7 +23,7 @@ import {
   recipientsOf,
   type StatementKind,
   type VaultRecipient,
-} from "./access-v3.ts";
+} from "./access.ts";
 
 const did = "did:plc:signedaccess";
 const vault = "0b6e4e2a-5f0e-4c7e-9d1a-3c2b1a0f9e8d";

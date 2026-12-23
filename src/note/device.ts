@@ -1,0 +1,212 @@
+import { z } from "zod";
+import type { VaultTransportRpc } from "../sync/vault-transport.ts";
+import { type Answer, answered, refusal, send } from "./http.ts";
+import { type PdsOptions, publicVault } from "./pds.ts";
+import {
+  type DeviceAuthorization,
+  type DeviceCredentialStore,
+  type DeviceCredentials,
+  type DeviceRequest,
+  deviceAuthorizationSchema,
+  deviceTokensSchema,
+  NoteError,
+} from "./types.ts";
+import { defaultFetch, type NoteRequest, vaultWriter } from "./vault.ts";
+
+/** A minute early, so no request leaves with a token that lapses on the way. */
+const REFRESH_MARGIN_MS = 60_000;
+const SLOW_DOWN_STEP_MS = 5000;
+
+export interface DeviceClientOptions extends PdsOptions {
+  /** NOTE's origin, already checked. */
+  host: string;
+}
+async function grant<T>(
+  { host, fetch = defaultFetch }: DeviceClientOptions,
+  path: "authorize" | "token" | "refresh",
+  body: object,
+  schema: z.ZodType<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  const answer = await send(fetch, `${host}/api/devices/${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    credentials: "omit",
+    signal,
+  });
+  if (!answer.response.ok) throw refusal(answer);
+  return answered(answer, schema);
+}
+function credentialsOf({
+  expiresIn,
+  ...tokens
+}: z.infer<typeof deviceTokensSchema>): DeviceCredentials {
+  return { ...tokens, accessExpiresAt: Date.now() + expiresIn * 1000 };
+}
+
+/** Resolves after `ms`, or rejects as soon as `signal` aborts. */
+export function wait(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
+    const abort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", abort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", abort, { once: true });
+  });
+}
+
+/** Starts linking a device or agent. */
+export const authorizeDevice = (
+  options: DeviceClientOptions,
+  request: DeviceRequest,
+  signal?: AbortSignal,
+): Promise<DeviceAuthorization> =>
+  grant(options, "authorize", request, deviceAuthorizationSchema, signal);
+
+/** Polls at the server's pace until the person approves; `EXPIRED_TOKEN` once the code lapses. */
+export async function pollDeviceTokens(
+  options: DeviceClientOptions,
+  authorization: Pick<
+    DeviceAuthorization,
+    "deviceCode" | "interval" | "expiresIn"
+  >,
+  signal?: AbortSignal,
+): Promise<DeviceCredentials> {
+  const deadline = Date.now() + authorization.expiresIn * 1000;
+  let interval = authorization.interval * 1000;
+  for (;;) {
+    await wait(interval, signal);
+    try {
+      return credentialsOf(
+        await grant(
+          options,
+          "token",
+          { deviceCode: authorization.deviceCode },
+          deviceTokensSchema,
+          signal,
+        ),
+      );
+    } catch (error) {
+      if (!(error instanceof NoteError)) throw error;
+      if (error.code === "SLOW_DOWN") interval += SLOW_DOWN_STEP_MS;
+      else if (error.code !== "AUTHORIZATION_PENDING") throw error;
+      if (Date.now() + interval >= deadline)
+        throw new NoteError("EXPIRED_TOKEN", 400);
+    }
+  }
+}
+
+/** The device's own requests, on tokens refreshed through `store`. */
+function deviceRequests(
+  options: DeviceClientOptions,
+  store: DeviceCredentialStore,
+) {
+  let refreshing: Promise<DeviceCredentials> | null = null;
+  /** Single-flight, and re-read first: a second rotation of a rotated token would be taken for theft and unlink the device. */
+  function rotate(stale: DeviceCredentials) {
+    refreshing ??= (async () => {
+      const latest = await store.read();
+      if (latest && latest.refreshToken !== stale.refreshToken) return latest;
+      const next = credentialsOf(
+        await grant(
+          options,
+          "refresh",
+          { refreshToken: stale.refreshToken },
+          deviceTokensSchema,
+        ),
+      );
+      if (next.did !== stale.did) throw new NoteError("INVALID_GRANT", 400);
+      await store.write(next);
+      return next;
+    })().finally(() => {
+      refreshing = null;
+    });
+    return refreshing;
+  }
+  async function credentials(rejected?: string) {
+    if (refreshing) return refreshing;
+    const current = await store.read();
+    if (!current) throw new NoteError("INVALID_GRANT", 400);
+    return current.accessToken !== rejected &&
+      current.accessExpiresAt - REFRESH_MARGIN_MS > Date.now()
+      ? current
+      : rotate(current);
+  }
+  const request: NoteRequest = async (path, { method, type, body }, signal) => {
+    const post = ({ accessToken, did }: DeviceCredentials) =>
+      send(options.fetch ?? defaultFetch, `${options.host}${path}`, {
+        method,
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": type,
+          "X-Note-Did": did,
+        },
+        body,
+        credentials: "omit",
+        signal,
+      });
+    const current = await credentials();
+    let answer: Answer = await post(current);
+    // A 401 is answered before anything is written, so one retry with a fresh token is safe.
+    if (answer.response.status === 401) {
+      answer = await post(await credentials(current.accessToken));
+      if (answer.response.status === 401)
+        throw new NoteError("INVALID_GRANT", 401);
+    }
+    if (!answer.response.ok) throw refusal(answer);
+    return answer;
+  };
+  return { request, credentials };
+}
+
+/**
+ * The vault for a linked device: read from the person's own server, written
+ * through NOTE's with the device's token. Reads need no token, but each one
+ * still keeps it fresh, so an unlinked device stops within one token's life
+ * even while it only reads; a server that can't be asked doesn't stop it.
+ */
+export function deviceVaultRpc(
+  options: DeviceClientOptions,
+  did: string,
+  store: DeviceCredentialStore,
+): VaultTransportRpc {
+  const { request, credentials } = deviceRequests(options, store);
+  const reader = publicVault(did, options);
+  return {
+    ...reader,
+    ...vaultWriter(request),
+    async read(signal) {
+      try {
+        await credentials();
+      } catch (error) {
+        if (!(error instanceof NoteError) || error.code === "INVALID_GRANT")
+          throw error;
+      }
+      return reader.read(signal);
+    },
+  };
+}
+
+/** Unlinks this device at NOTE's server; its slot in the notepad stays until someone removes it in Access. */
+export async function revokeOwnDevice(
+  options: DeviceClientOptions,
+  store: DeviceCredentialStore,
+): Promise<void> {
+  const { request } = deviceRequests(options, store);
+  try {
+    await request("/api/devices/revoke", {
+      method: "POST",
+      type: "application/json",
+      body: "{}",
+    });
+  } catch (error) {
+    if (!(error instanceof NoteError && error.code === "INVALID_GRANT"))
+      throw error;
+  }
+}

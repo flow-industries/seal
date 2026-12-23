@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import {
   createAccessHeader,
   createAccessRecipient,
-} from "../src/crypto/access-v2.ts";
+} from "../src/crypto/slots.ts";
 import { CHUNK_BYTES, encryptContainer } from "../src/crypto/container.ts";
 import {
   assertFreshPublication,

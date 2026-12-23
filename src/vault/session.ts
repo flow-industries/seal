@@ -1,7 +1,6 @@
 import Dexie, { type ObservabilitySet } from "dexie";
-import type { RootMetadata } from "../crypto/access-v3.ts";
+import type { AccessMetadata } from "../crypto/access.ts";
 import {
-  authorityOf,
   type EntryAuthority,
   type EntrySigner,
   entrySigner,
@@ -115,11 +114,11 @@ export interface SessionOptions extends SessionServices {
    * Who signs this session's writes, which recipients verify signatures and
    * whose admin signatures run by themselves (the unlock decides, knowing how
    * the device came to trust its access). Without it nothing is signed and
-   * every note may run, as in an unsigned vault.
+   * every note may run.
    */
   authorship?: {
     signer?: EntrySigner;
-    access: RootMetadata;
+    access: AccessMetadata;
     runners: RunPolicy;
   };
 }
@@ -222,13 +221,6 @@ export interface Provenance {
   replaces?: boolean;
 }
 const runnable = (path: string) => /\.(mdx|[jt]sx?)$/iu.test(path);
-/**
- * Whom a session over an unsigned root can check signatures against. That root
- * vouches for nobody, and any key holder could have written it, so such a
- * session runs nothing, signs nothing, and shows everything as not signed. A
- * later sync of an unsigned root doesn't change that.
- */
-const NOBODY: EntryAuthority = [];
 export interface NoteSummary {
   id: string;
   name: string;
@@ -410,7 +402,7 @@ export class VaultSession {
       ? { ...signer, privateKey: signer.privateKey.slice() }
       : null;
     this.authority = options.authorship
-      ? (authorityOf(options.authorship.access) ?? NOBODY)
+      ? options.authorship.access.recipients
       : null;
     const runners = options.authorship?.runners ?? [];
     this.runners =
@@ -428,8 +420,8 @@ export class VaultSession {
     );
   }
   /** Adopts the access a sync verified, against which every signature is checked from now on. */
-  authorize(access: RootMetadata): void {
-    const authority = authorityOf(access) ?? (this.authority && NOBODY);
+  authorize(access: AccessMetadata): void {
+    const authority = access.recipients;
     if (JSON.stringify(authority) === JSON.stringify(this.authority)) return;
     this.authority = authority;
     this.origins.clear();

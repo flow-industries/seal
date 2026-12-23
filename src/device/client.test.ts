@@ -38,7 +38,7 @@ import {
   recipientsOf,
   seedRecipientFromKeys,
   type VaultRecipient,
-} from "../crypto/access-v3.ts";
+} from "../crypto/access.ts";
 import {
   authorityOf,
   type EntrySigner,
@@ -54,9 +54,9 @@ import {
 import { rekeySnapshot } from "../sync/rekey.ts";
 import type { SnapshotEntry } from "../sync/vault-snapshot.ts";
 import {
-  AuthVaultTransport,
+  VaultTransport,
   readVerifiedVaultRoot,
-  type VaultRecordV2,
+  type VaultRecord,
 } from "../sync/vault-transport.ts";
 import type { TrustLoss } from "../vault/session.ts";
 import { vaultDatabaseNames } from "../vault/storage.ts";
@@ -201,7 +201,7 @@ const deviceOptions = (w: Linked) => ({
   fetch: w.note.fetch,
 });
 const adminTransport = (w: Linked) =>
-  new AuthVaultTransport(w.note.browserRpc, {
+  new VaultTransport(w.note.browserRpc, {
     key: w.admin.key,
     did,
     ...w.admin.state,
@@ -414,7 +414,7 @@ describe("device client", () => {
       3,
     );
     const current = note.record();
-    const writer = new AuthVaultTransport(note.browserRpc, {
+    const writer = new VaultTransport(note.browserRpc, {
       key: admin.key,
       did,
       ...dropped,
@@ -964,7 +964,7 @@ describe("a device vault's writes follow the session's carry rules", () => {
 function stalling(
   expiresIn: number,
   token: () => Response | Promise<Response>,
-  records: () => VaultRecordV2 | null | Promise<VaultRecordV2 | null> = () =>
+  records: () => VaultRecord | null | Promise<VaultRecord | null> = () =>
     null,
   authorize: { userCode?: string; verificationUri?: string } = {},
 ) {
@@ -1249,7 +1249,7 @@ describe("the device keeps its own ten minutes, and no search carries over", () 
     const { promise: readStarted, resolve: startRead } =
       Promise.withResolvers<void>();
     const { promise: searched, resolve: finishSearch } =
-      Promise.withResolvers<VaultRecordV2>();
+      Promise.withResolvers<VaultRecord>();
     // Flow ID holds the first read open (in practice by trickling body bytes) while it searches.
     const flowId = stalling(LINK_WINDOW_MS / 1000, issued, () => {
       startRead();
@@ -1382,7 +1382,7 @@ async function rotate(w: Linked) {
     { key: w.admin.key, epoch: 1 },
     { key, epoch: 2 },
   );
-  const writer = new AuthVaultTransport(w.note.browserRpc, {
+  const writer = new VaultTransport(w.note.browserRpc, {
     key,
     did,
     ...state,

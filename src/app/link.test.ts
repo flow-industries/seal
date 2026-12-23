@@ -15,13 +15,13 @@ import {
   passkeyVault,
   signedVault,
 } from "../../tests/unlock-fixture.ts";
-import { openAccessSlot, v2PrfInput } from "../crypto/access-v2.ts";
+import { openAccessSlot, prfInput } from "../crypto/slots.ts";
 import {
   createSeedRecipient,
   type LinkHandoff,
   passkeyAdmin,
   type VaultRecipient,
-} from "../crypto/access-v3.ts";
+} from "../crypto/access.ts";
 import {
   linkCommitment,
   sealLinkHandoff,
@@ -32,7 +32,7 @@ import { handedCheckpoint, LINK_UNVERIFIED } from "../device/client.ts";
 import { SyncFailure } from "../sync/records.ts";
 import {
   readVerifiedVaultRoot,
-  type VaultRecordV2,
+  type VaultRecord,
 } from "../sync/vault-transport.ts";
 import type { TrustLoss } from "../vault/session.ts";
 import { localRuntime } from "./local-runtime.ts";
@@ -72,7 +72,7 @@ const prfFor = (fill: number) => new Uint8Array(32).fill(fill);
 /** A PDS holding one record, and a browser port for whichever passkey is connected. */
 async function fixture(initial?: {
   key: Uint8Array;
-  header: VaultRecordV2;
+  header: VaultRecord;
   checkpoint: CheckpointPolicy | null;
 }) {
   const key = initial?.key ?? new Uint8Array(32).fill(9);
@@ -83,14 +83,14 @@ async function fixture(initial?: {
     ? await encryptedHeader(key, created.state, did)
     : initial?.header;
   if (!first) throw new Error("Missing fixture header");
-  let header: VaultRecordV2 = first;
+  let header: VaultRecord = first;
   let cid = 1;
   let checkpoint: CheckpointPolicy | null = created
     ? savedCheckpoint(created.state)
     : (initial?.checkpoint ?? null);
   let credential = "connected";
   let prf = prfFor(7);
-  const writes: VaultRecordV2[] = [];
+  const writes: VaultRecord[] = [];
   const scopes: (string | undefined)[] = [];
   let failPublish = false;
   /** The next put leaves, lands only if `lands`, and its answer is lost as `error`; with `readBackFails`, so is the next header read. */
@@ -147,7 +147,7 @@ async function fixture(initial?: {
       if (lost) throw lost.error;
     },
     evaluatePrf: async (input) => {
-      expect(input).toEqual(await v2PrfInput());
+      expect(input).toEqual(await prfInput());
       return prf.slice();
     },
     runtime: (session) => localRuntime(session),
@@ -169,7 +169,7 @@ async function fixture(initial?: {
     key,
     admin: created?.admin,
     header: () => header,
-    setHeader: (value: VaultRecordV2) => {
+    setHeader: (value: VaultRecord) => {
       header = value;
       cid++;
     },

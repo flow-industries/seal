@@ -4,15 +4,13 @@ import {
   ACCESS_SLOTS,
   type AccessHeader,
   accessHeaderCommitment,
-  accessRecipientSchema,
   createAccessHeader,
   createAccessRecipient,
   deriveSeed,
   encoded32,
   openAccessSlot,
   passkeySeed,
-  type SlotVersion,
-} from "./access-v2.ts";
+} from "./slots.ts";
 
 const encoder = new TextEncoder();
 export const encoded64 = z.string().regex(/^[A-Za-z0-9_-]{85}[AQgw]$/);
@@ -24,38 +22,25 @@ const roles = {
   agent: "agent",
 } as const;
 export type RecipientKind = keyof typeof roles;
-/** A passkey without `signPublicKey` came from a v2 root and cannot sign until it upgrades itself. */
 export const vaultRecipientSchema = z
   .object({
     id: encoded32,
     kind: z.enum(["passkey", "recovery", "device", "agent"]),
     role: z.enum(["admin", "writer", "agent"]),
     boxPublicKey: encoded32,
-    signPublicKey: encoded32.optional(),
+    signPublicKey: encoded32,
     label: z.string().min(1).max(64).optional(),
   })
   .strict()
-  .refine(
-    (recipient) =>
-      recipient.role === roles[recipient.kind] &&
-      (recipient.kind === "passkey" || recipient.signPublicKey !== undefined),
-  );
+  .refine((recipient) => recipient.role === roles[recipient.kind]);
 export type VaultRecipient = z.infer<typeof vaultRecipientSchema>;
 /** What a holder needs to recognise its own slot in a verified root. */
 export type RecipientRef = Pick<VaultRecipient, "id" | "boxPublicKey">;
 const distinct = (values: readonly string[]) =>
   new Set(values).size === values.length;
-/** Only a `change` by a pinned admin, or a legacy passkey's `upgrade`, may replace a pinned statement. */
-export type StatementKind =
-  | "create"
-  | "migrate"
-  | "recover"
-  | "change"
-  | "upgrade";
-const bindingSchema = z
-  .object({ publicKey: encoded32, signature: encoded64 })
-  .strict();
-export type LegacyBinding = z.infer<typeof bindingSchema>;
+const statementKind = z.enum(["create", "change"]);
+/** Only a `change` by a pinned admin may replace a pinned statement. */
+export type StatementKind = z.infer<typeof statementKind>;
 /**
  * The pin handoff for the device the current statement linked (see
  * `src/crypto/link.ts`). It sits outside the statement and the salt, so a
@@ -78,12 +63,11 @@ export const accessMetadataSchema = z
     accessCommitment: z.string().length(43),
     statement: z
       .object({
-        kind: z.enum(["create", "migrate", "recover", "change", "upgrade"]),
+        kind: statementKind,
         signer: encoded32,
         sequence: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
         nonce: encoded32,
         signature: encoded64,
-        binding: bindingSchema.optional(),
       })
       .strict(),
     link: linkHandoffSchema.optional(),
@@ -94,23 +78,7 @@ export const accessMetadataSchema = z
       distinct(recipients.map((recipient) => recipient.id)) &&
       distinct(recipients.map((recipient) => recipient.boxPublicKey)),
   );
-const legacyMetadataSchema = z
-  .object({
-    recipients: z.array(accessRecipientSchema).min(1).max(16),
-    accessCommitment: z.string().length(43),
-  })
-  .strict()
-  .refine(
-    ({ recipients }) =>
-      distinct(recipients.map((recipient) => recipient.credentialHash)) &&
-      distinct(recipients.map((recipient) => recipient.publicKey)),
-  );
-export const rootMetadataSchema = z.union([
-  accessMetadataSchema,
-  legacyMetadataSchema,
-]);
 export type AccessMetadata = z.infer<typeof accessMetadataSchema>;
-export type RootMetadata = z.infer<typeof rootMetadataSchema>;
 /**
  * Digests only, so a device's checkpoint holds no root metadata in the clear:
  * the accepted statement, its sequence, the admins able to sign the next one,
@@ -128,7 +96,7 @@ export type PinnedAccess = z.infer<typeof pinnedAccessSchema>;
 /** The slots and the root metadata that describes them; content writes reuse both verbatim. */
 export interface VaultAccess {
   header: AccessHeader;
-  metadata: RootMetadata;
+  metadata: AccessMetadata;
 }
 /** An admin able to sign access statements. The caller wipes `privateKey`. */
 export interface AccessSigner {
@@ -161,7 +129,7 @@ async function sha256(...parts: Uint8Array[]): Promise<Uint8Array> {
 const digest = async (text: string) =>
   encode(await sha256(encoder.encode(text)));
 
-/** Flow ID derives the same id when it registers a device, so the two must agree byte for byte. */
+/** NOTE's server derives the same id when it registers a device, so the two must agree byte for byte. */
 export async function seedRecipientId(signPublicKey: string): Promise<string> {
   return encode(
     await sha256(
@@ -171,21 +139,11 @@ export async function seedRecipientId(signPublicKey: string): Promise<string> {
   );
 }
 
-/** v2 roots list bare passkeys; they read as legacy admins that cannot sign. */
-export function recipientsOf(metadata: RootMetadata): VaultRecipient[] {
-  if ("version" in metadata) return metadata.recipients;
-  return metadata.recipients.map((recipient) => ({
-    id: recipient.credentialHash,
-    kind: "passkey",
-    role: "admin",
-    boxPublicKey: recipient.publicKey,
-  }));
-}
 export function listsRecipient(
-  metadata: RootMetadata,
+  metadata: AccessMetadata,
   own: RecipientRef,
 ): boolean {
-  return recipientsOf(metadata).some(
+  return metadata.recipients.some(
     (recipient) =>
       recipient.id === own.id && recipient.boxPublicKey === own.boxPublicKey,
   );
@@ -218,80 +176,6 @@ export async function passkeyAdmin(
     };
   } finally {
     sodium.memzero(seed);
-  }
-}
-function bindingMessage(
-  context: AccessContext,
-  recipient: VaultRecipient,
-): Uint8Array {
-  return encoder.encode(
-    JSON.stringify([
-      "flow-note/v3/upgrade",
-      context.did,
-      context.vault,
-      context.epoch,
-      recipient.id,
-      recipient.signPublicKey ?? null,
-    ]),
-  );
-}
-
-/**
- * Proves a legacy passkey owns the signing key it adds. Ed25519 and X25519
- * keys from one seed share a scalar, so this signs with the scalar behind the
- * passkey's v2 box key, once, over a message no other statement uses.
- */
-export async function passkeyBinding(
-  prf: Uint8Array,
-  credentialId: string,
-  context: AccessContext,
-  recipient: VaultRecipient,
-): Promise<LegacyBinding> {
-  const seed = await passkeySeed(
-    prf,
-    credentialId,
-    context.did,
-    "flow-note/v2/access-recipient",
-  );
-  try {
-    const pair = sodium.crypto_sign_seed_keypair(seed);
-    try {
-      return {
-        publicKey: encode(pair.publicKey),
-        signature: encode(
-          sodium.crypto_sign_detached(
-            bindingMessage(context, recipient),
-            pair.privateKey,
-          ),
-        ),
-      };
-    } finally {
-      sodium.memzero(pair.privateKey);
-    }
-  } finally {
-    sodium.memzero(seed);
-  }
-}
-function bindsBoxKey(
-  recipient: VaultRecipient,
-  binding: LegacyBinding | undefined,
-  context: AccessContext,
-): boolean {
-  if (!binding) return false;
-  try {
-    return (
-      sodium.memcmp(
-        sodium.crypto_sign_ed25519_pk_to_curve25519(decode(binding.publicKey)),
-        decode(recipient.boxPublicKey),
-      ) &&
-      sodium.crypto_sign_verify_detached(
-        decode(binding.signature),
-        bindingMessage(context, recipient),
-        decode(binding.publicKey),
-      )
-    );
-  } catch {
-    return false;
   }
 }
 async function seedPair(seed: Uint8Array, purpose: "box" | "sign") {
@@ -386,7 +270,7 @@ export async function openWithSeed(
   header: AccessHeader,
   seed: Uint8Array,
   did: string,
-): Promise<{ key: Uint8Array; version: SlotVersion }> {
+): Promise<Uint8Array> {
   const pair = await seedPair(seed, "box");
   try {
     return await openAccessSlot(header, pair, did);
@@ -406,22 +290,25 @@ function tuples(recipients: readonly VaultRecipient[]) {
     recipient.kind,
     recipient.role,
     recipient.boxPublicKey,
-    recipient.signPublicKey ?? null,
+    recipient.signPublicKey,
     recipient.label ?? null,
   ]);
 }
+/**
+ * Two places the frozen encodings below keep for a proof no statement carries
+ * any more. They stay null, so every signed vault still verifies.
+ */
+const RETIRED_BINDING = [null, null] as const;
 interface StatementFields {
   kind: StatementKind;
   signer: string;
   sequence: number;
   recipients: readonly VaultRecipient[];
-  binding?: LegacyBinding;
 }
 /**
  * The header's salt commits to everything the statement says except its
- * signature, including an upgrade's binding, so the statement cannot change
- * while the slots stay byte-identical, which is all Flow ID lets a device
- * token write.
+ * signature, so the statement cannot change while the slots stay
+ * byte-identical, which is all NOTE's server lets a device token write.
  *
  * This salt and `statementMessage` (with the `tuples` both encode) are frozen:
  * signed vaults exist. Every reader recomputes them, recovery included, so a
@@ -446,13 +333,12 @@ async function signedSalt(
         fields.signer,
         fields.sequence,
         tuples(fields.recipients),
-        fields.binding?.publicKey ?? null,
-        fields.binding?.signature ?? null,
+        ...RETIRED_BINDING,
       ]),
     ),
   );
 }
-/** The salt a v3 root's statement requires of its header. */
+/** The salt a statement requires of its header. */
 export async function accessSaltFor(
   metadata: AccessMetadata,
   context: AccessContext,
@@ -501,15 +387,10 @@ function recipientDigest(recipient: VaultRecipient): Promise<string> {
 }
 /** The pinned statement's sequence, or the root's, whichever is later; a new statement must exceed it. */
 export function nextSequence(
-  metadata: RootMetadata,
+  metadata: AccessMetadata,
   pinned: PinnedAccess | null,
 ): number {
-  return (
-    Math.max(
-      pinned?.sequence ?? 0,
-      "version" in metadata ? metadata.statement.sequence : 0,
-    ) + 1
-  );
+  return Math.max(pinned?.sequence ?? 0, metadata.statement.sequence) + 1;
 }
 
 /**
@@ -519,11 +400,8 @@ export function nextSequence(
 export async function createAccess(
   key: Uint8Array,
   context: AccessContext,
-  statement: Omit<StatementFields, "signer"> & {
-    signer: AccessSigner;
-    binding?: LegacyBinding;
-  },
-): Promise<VaultAccess & { metadata: AccessMetadata }> {
+  statement: Omit<StatementFields, "signer"> & { signer: AccessSigner },
+): Promise<VaultAccess> {
   await sodium.ready;
   const recipients = sortById(
     z
@@ -551,19 +429,6 @@ export async function createAccess(
     await signedSalt(fields, context, nonce),
   );
   const accessCommitment = await accessHeaderCommitment(header);
-  const signed: AccessMetadata["statement"] = {
-    kind: fields.kind,
-    signer: fields.signer,
-    sequence: fields.sequence,
-    nonce: encode(nonce),
-    signature: encode(
-      sodium.crypto_sign_detached(
-        statementMessage(fields, context, accessCommitment),
-        statement.signer.privateKey,
-      ),
-    ),
-  };
-  if (statement.binding) signed.binding = statement.binding;
   return {
     header,
     metadata: accessMetadataSchema.parse({
@@ -571,18 +436,29 @@ export async function createAccess(
       epoch: context.epoch,
       recipients,
       accessCommitment,
-      statement: signed,
+      statement: {
+        kind: fields.kind,
+        signer: fields.signer,
+        sequence: fields.sequence,
+        nonce: encode(nonce),
+        signature: encode(
+          sodium.crypto_sign_detached(
+            statementMessage(fields, context, accessCommitment),
+            statement.signer.privateKey,
+          ),
+        ),
+      },
     }),
   };
 }
 
 /** The recipients of `metadata` this device trusted when it pinned its last statement. */
 export async function pinnedRecipients(
-  metadata: RootMetadata,
+  metadata: AccessMetadata,
   pinned: PinnedAccess,
 ): Promise<VaultRecipient[]> {
   const kept: VaultRecipient[] = [];
-  for (const recipient of recipientsOf(metadata))
+  for (const recipient of metadata.recipients)
     if (pinned.recipients.includes(await recipientDigest(recipient)))
       kept.push(recipient);
   return kept;
@@ -593,43 +469,8 @@ export async function isPinnedAdmin(
 ): Promise<boolean> {
   return (
     recipient.role === "admin" &&
-    !!recipient.signPublicKey &&
     pinned.admins.includes(await adminDigest(recipient))
   );
-}
-/** An upgrade changes nothing but the signer's own legacy entry, which gains its signing key. */
-async function upgradesPinnedSet(
-  metadata: AccessMetadata,
-  author: VaultRecipient,
-  pinned: PinnedAccess,
-): Promise<boolean> {
-  if (
-    author.kind !== "passkey" ||
-    metadata.recipients.length !== pinned.recipients.length
-  )
-    return false;
-  const legacy: VaultRecipient = {
-    id: author.id,
-    kind: author.kind,
-    role: author.role,
-    boxPublicKey: author.boxPublicKey,
-  };
-  if (author.label !== undefined) legacy.label = author.label;
-  for (const recipient of metadata.recipients)
-    if (
-      !pinned.recipients.includes(
-        await recipientDigest(recipient === author ? legacy : recipient),
-      )
-    )
-      return false;
-  return true;
-}
-
-export interface AcceptOptions {
-  /** The root's epoch is above the device's checkpoint. */
-  rekeyed?: boolean;
-  /** The passkey unlocking now: an unpinned device trusts a re-key only from it. */
-  unlocker?: VaultRecipient;
 }
 /** The one error for any access statement this device cannot trust. */
 export const UNTRUSTED_ACCESS =
@@ -639,41 +480,20 @@ export const UNTRUSTED_ACCESS =
  * Accepts `metadata` (already bound to its header by the root's commitment
  * and salt) and returns the admin set to pin.
  *
- * - With a pin, only the pinned statement, a later `change` signed by a
- *   pinned admin, or a legacy passkey's proven `upgrade` passes.
- * - Without one, the first self-consistent statement is trusted, except that
- *   a re-key must be a `change` signed by the unlocking passkey.
- * - An unsigned v2 root passes only while nothing is pinned and no re-key
- *   happened.
+ * With a pin, only the pinned statement or a later `change` signed by a pinned
+ * admin passes, a re-key included. Without one, the first self-consistent
+ * statement is trusted; how far is the caller's to say (`PinTrust`).
  */
 export async function acceptAccess(
   metadata: AccessMetadata,
   context: AccessContext,
   pinned: PinnedAccess | null,
-  options?: AcceptOptions,
-): Promise<PinnedAccess>;
-export async function acceptAccess(
-  metadata: RootMetadata,
-  context: AccessContext,
-  pinned: PinnedAccess | null,
-  options?: AcceptOptions,
-): Promise<PinnedAccess | null>;
-export async function acceptAccess(
-  metadata: RootMetadata,
-  context: AccessContext,
-  pinned: PinnedAccess | null,
-  { rekeyed = false, unlocker }: AcceptOptions = {},
-): Promise<PinnedAccess | null> {
+): Promise<PinnedAccess> {
   await sodium.ready;
-  if (!("version" in metadata)) {
-    if (pinned || rekeyed) throw new Error(UNTRUSTED_ACCESS);
-    return null;
-  }
-  const { kind, signer, signature, binding } = metadata.statement;
+  const { kind, signer, signature } = metadata.statement;
   if (
     metadata.epoch !== context.epoch ||
-    (kind === "create" && context.epoch !== 1) ||
-    (rekeyed && kind !== "change")
+    (kind === "create" && context.epoch !== 1)
   )
     throw new Error(UNTRUSTED_ACCESS);
   const fields = { ...metadata.statement, recipients: metadata.recipients };
@@ -683,19 +503,18 @@ export async function acceptAccess(
       "flow-note/v3/statement",
       encode(message),
       signature,
-      binding?.publicKey ?? null,
-      binding?.signature ?? null,
+      ...RETIRED_BINDING,
     ]),
   );
   if (pinned?.statement === statement) return pinned;
   const author = metadata.recipients.find(
     (recipient) => recipient.id === signer && recipient.role === "admin",
   );
-  if (!author?.signPublicKey) throw new Error(UNTRUSTED_ACCESS);
+  if (!author) throw new Error(UNTRUSTED_ACCESS);
   for (const recipient of metadata.recipients)
     if (
       recipient.kind !== "passkey" &&
-      recipient.id !== (await seedRecipientId(recipient.signPublicKey ?? ""))
+      recipient.id !== (await seedRecipientId(recipient.signPublicKey))
     )
       throw new Error(UNTRUSTED_ACCESS);
   if (
@@ -703,29 +522,23 @@ export async function acceptAccess(
       decode(signature),
       message,
       decode(author.signPublicKey),
-    ) ||
-    (kind === "upgrade" && !bindsBoxKey(author, binding, context))
+    )
   )
     throw new Error(UNTRUSTED_ACCESS);
-  if (pinned) {
-    const authorized =
+  if (
+    pinned &&
+    !(
+      kind === "change" &&
       metadata.statement.sequence > pinned.sequence &&
-      (kind === "change"
-        ? await isPinnedAdmin(author, pinned)
-        : kind === "upgrade" &&
-          (await upgradesPinnedSet(metadata, author, pinned)));
-    if (!authorized) throw new Error(UNTRUSTED_ACCESS);
-  } else if (
-    rekeyed &&
-    (unlocker?.id !== author.id ||
-      unlocker.signPublicKey !== author.signPublicKey)
+      (await isPinnedAdmin(author, pinned))
+    )
   )
     throw new Error(UNTRUSTED_ACCESS);
   const admins: string[] = [];
   const recipients: string[] = [];
   for (const recipient of metadata.recipients) {
     recipients.push(await recipientDigest(recipient));
-    if (recipient.role === "admin" && recipient.signPublicKey)
+    if (recipient.role === "admin")
       admins.push(await adminDigest(recipient));
   }
   return pinnedAccessSchema.parse({

@@ -7,9 +7,9 @@ import {
   passkeyVault,
   signedVault,
 } from "../../tests/unlock-fixture.ts";
-import { createAccessRecipient } from "../crypto/access-v2.ts";
-import { createSeedRecipient } from "../crypto/access-v3.ts";
-import type { VaultRecordV2 } from "../sync/vault-transport.ts";
+import { createAccessRecipient } from "../crypto/slots.ts";
+import { createSeedRecipient } from "../crypto/access.ts";
+import type { VaultRecord } from "../sync/vault-transport.ts";
 import { VaultDatabase } from "../vault/storage.ts";
 import { localRuntime } from "./local-runtime.ts";
 import type { NoteRuntime } from "./runtime.ts";
@@ -28,7 +28,7 @@ const did = "did:plc:authorship-unlock";
 const prf = () => new Uint8Array(32).fill(7);
 
 function passkeyPort(
-  header: VaultRecordV2,
+  header: VaultRecord,
   checkpoint: CheckpointPolicy | null,
 ): UnlockPort {
   return {

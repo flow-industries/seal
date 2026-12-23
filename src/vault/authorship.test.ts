@@ -6,14 +6,14 @@ import { planPreviewAssets } from "../../tests/preview-planner.ts";
 import { legacyHeader, signedVault } from "../../tests/unlock-fixture.ts";
 import { SYNC_LOCKED } from "../app/runtime.ts";
 import { synchronizedRuntime } from "../app/synchronized-runtime.ts";
-import { createAccessRecipient } from "../crypto/access-v2.ts";
+import { createAccessRecipient } from "../crypto/slots.ts";
 import {
   type AccessSigner,
   createSeedRecipient,
   passkeyAdmin,
-  type RootMetadata,
+  type AccessMetadata,
   seedSigningKey,
-} from "../crypto/access-v3.ts";
+} from "../crypto/access.ts";
 import {
   type EntrySigner,
   type RunPolicy,
@@ -78,7 +78,7 @@ async function world() {
   const access = state.access.metadata;
   function open(
     signer?: EntrySigner,
-    metadata: RootMetadata = access,
+    metadata: AccessMetadata = access,
     runners: RunPolicy = signer ? [signer] : [],
   ) {
     const session = createSession({
@@ -108,7 +108,7 @@ async function world() {
   };
 }
 /** A PDS holding one snapshot, read and written through the real sync engine. */
-function remote(entries: SnapshotEntry[], access: RootMetadata) {
+function remote(entries: SnapshotEntry[], access: AccessMetadata) {
   let snapshot: VaultSnapshot = { cid: "remote-1", entries, access };
   let writes = 1;
   const transport: VaultSnapshotTransport = {

@@ -14,11 +14,11 @@ import type {
   VaultHeader,
   VerifiedVault,
 } from "../src/app/unlock.ts";
-import type { PinnedAccess, VaultAccess } from "../src/crypto/access-v3.ts";
+import type { PinnedAccess, VaultAccess } from "../src/crypto/access.ts";
 import { SyncFailure } from "../src/sync/records.ts";
 import type { SnapshotEntry } from "../src/sync/vault-snapshot.ts";
 import {
-  AuthVaultTransport,
+  VaultTransport,
   MANAGED_QUOTA_BYTES,
   type VaultTransportRpc,
   type VerifiedBase,
@@ -83,7 +83,7 @@ export function accessView(
  * through `rpc`. It holds no offline cache and no legacy reset.
  */
 export function passkeyPort(options: PasskeyPortOptions): UnlockPort & {
-  transport(key: Uint8Array, state: VerifiedVault): AuthVaultTransport;
+  transport(key: Uint8Array, state: VerifiedVault): VaultTransport;
 } {
   const { did, userId, rpc } = options;
   const id = `${userId}:${did}`;
@@ -124,7 +124,7 @@ export function passkeyPort(options: PasskeyPortOptions): UnlockPort & {
     state: VerifiedVault,
     over?: VerifiedBase | null,
   ) =>
-    new AuthVaultTransport(rpc, {
+    new VaultTransport(rpc, {
       key,
       did,
       ...state,
@@ -219,7 +219,7 @@ export function passkeyPort(options: PasskeyPortOptions): UnlockPort & {
       let over: VerifiedBase | null = null;
       if (expectedCid) {
         // unlockVault verified the record at expectedCid; the reader only fetches its entries for the new access.
-        const reader = new AuthVaultTransport(rpc, {
+        const reader = new VaultTransport(rpc, {
           key,
           did,
           vault: state.vault,
@@ -246,7 +246,7 @@ export function passkeyPort(options: PasskeyPortOptions): UnlockPort & {
     },
     async rekey(from, to, expectedCid, reencrypt) {
       // A recovery re-keys a root this passkey may not be listed in, so the reader checks only the pin it was given.
-      const reader = new AuthVaultTransport(rpc, {
+      const reader = new VaultTransport(rpc, {
         key: from.key,
         did,
         vault: from.state.vault,

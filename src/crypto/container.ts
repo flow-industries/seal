@@ -8,7 +8,6 @@ const NONCE_BYTES = 12;
 const TAG_BYTES = 16;
 const LENGTH_BYTES = 4;
 export const CHUNK_PLAINTEXT_BYTES = CHUNK_BYTES - NONCE_BYTES - TAG_BYTES;
-export const MAX_CONTAINER_BYTES = MAX_CHUNKS * CHUNK_PLAINTEXT_BYTES;
 export const MAX_BASE_BYTES = (MAX_CHUNKS - 1) * CHUNK_PLAINTEXT_BYTES;
 export const JOURNAL_PLAINTEXT_BYTES = CHUNK_PLAINTEXT_BYTES - LENGTH_BYTES;
 const ROOT_PLAINTEXT_BYTES = ROOT_BYTES - NONCE_BYTES - TAG_BYTES;
@@ -28,44 +27,35 @@ export interface ContainerEnvelope {
 const epochSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const identifier = z.string().min(1).max(4096);
 const digest = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
-const manifestSchema = z.discriminatedUnion("version", [
-  z.strictObject({
-    version: z.literal(2),
-    vault: identifier,
-    epoch: epochSchema,
-    generation: digest,
-    byteLength: z.number().int().min(0).max(MAX_CONTAINER_BYTES),
-    chunkCount: z.number().int().min(1).max(MAX_CHUNKS),
-    chunkHashes: z.array(digest).min(1).max(MAX_CHUNKS),
-    metadata: z.json(),
+const manifestSchema = z.strictObject({
+  version: z.literal(3),
+  vault: identifier,
+  epoch: epochSchema,
+  generation: digest,
+  byteLength: z.number().int().min(0).max(MAX_BASE_BYTES),
+  chunkCount: z
+    .number()
+    .int()
+    .min(0)
+    .max(MAX_CHUNKS - 1),
+  chunkHashes: z.array(digest).max(MAX_CHUNKS - 1),
+  journal: z.strictObject({
+    hash: digest,
+    entries: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+    compactAt: z.number().int().min(0).max(JOURNAL_PLAINTEXT_BYTES),
   }),
-  z.strictObject({
-    version: z.literal(3),
-    vault: identifier,
-    epoch: epochSchema,
-    generation: digest,
-    byteLength: z.number().int().min(0).max(MAX_BASE_BYTES),
-    chunkCount: z
-      .number()
-      .int()
-      .min(0)
-      .max(MAX_CHUNKS - 1),
-    chunkHashes: z.array(digest).max(MAX_CHUNKS - 1),
-    journal: z.strictObject({
-      hash: digest,
-      entries: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
-      compactAt: z.number().int().min(0).max(JOURNAL_PLAINTEXT_BYTES),
-    }),
-    metadata: z.json(),
-  }),
-]);
+  metadata: z.json(),
+});
 export type ContainerManifest = z.infer<typeof manifestSchema>;
-export type JournaledManifest = Extract<ContainerManifest, { version: 3 }>;
-/** The immutable part of a journaled container that journal writes reuse. */
+/** The immutable part of a container that journal writes reuse. */
 export type ContainerBase = Pick<
-  JournaledManifest,
+  ContainerManifest,
   "generation" | "byteLength" | "chunkCount" | "chunkHashes"
 >;
+export interface SealedChunk {
+  bytes: Uint8Array;
+  hash: string;
+}
 type ChunkBinding = Pick<
   ContainerManifest,
   "vault" | "epoch" | "generation" | "chunkCount"
@@ -97,17 +87,7 @@ function random(length: number): Uint8Array<ArrayBuffer> {
     );
   return bytes;
 }
-export function containerChunkCount(byteLength: number): number {
-  if (
-    !Number.isSafeInteger(byteLength) ||
-    byteLength < 0 ||
-    byteLength > MAX_CONTAINER_BYTES
-  )
-    throw new Error("Container size exceeds limit");
-  const needed = Math.max(1, Math.ceil(byteLength / CHUNK_PLAINTEXT_BYTES));
-  return 2 ** Math.ceil(Math.log2(needed));
-}
-/** Base chunks of a journaled container: one less than a power of two, so the journal chunk completes the bucket. An empty base has none. */
+/** Base chunks of a container: one less than a power of two, so the journal chunk completes the bucket. An empty base has none. */
 export function baseChunkCount(byteLength: number): number {
   if (
     !Number.isSafeInteger(byteLength) ||
@@ -118,22 +98,15 @@ export function baseChunkCount(byteLength: number): number {
   const needed = Math.ceil(byteLength / CHUNK_PLAINTEXT_BYTES);
   return 2 ** Math.ceil(Math.log2(needed + 1)) - 1;
 }
-/** The record blobs a manifest authenticates: its base chunks, plus the journal chunk when it has one. */
-export function containerBlobCount(manifest: ContainerManifest): number {
-  return manifest.version === 3 ? manifest.chunkCount + 1 : manifest.chunkCount;
-}
+/** The record blobs a manifest authenticates: its base chunks and the journal chunk. */
+export const containerBlobCount = (manifest: ContainerManifest) =>
+  manifest.chunkCount + 1;
 // biome-ignore lint/plugin: Decrypted JSON is untrusted until this schema boundary.
 function validateManifest(value: unknown): ContainerManifest {
   const manifest = manifestSchema.parse(value);
-  const journaled = manifest.version === 3;
-  const hashes = journaled
-    ? [...manifest.chunkHashes, manifest.journal.hash]
-    : manifest.chunkHashes;
-  const chunkCount = journaled
-    ? baseChunkCount(manifest.byteLength)
-    : containerChunkCount(manifest.byteLength);
+  const hashes = [...manifest.chunkHashes, manifest.journal.hash];
   if (
-    manifest.chunkCount !== chunkCount ||
+    manifest.chunkCount !== baseChunkCount(manifest.byteLength) ||
     manifest.chunkHashes.length !== manifest.chunkCount ||
     new Set(hashes).size !== hashes.length
   )
@@ -262,36 +235,31 @@ function unframe(framed: Uint8Array, error: string): Uint8Array {
     throw new Error(error);
   return framed.subarray(LENGTH_BYTES, LENGTH_BYTES + length);
 }
-async function encryptChunks(
-  key: Uint8Array,
+/** Seals chunk `index` of `plaintext`, with fresh padding and a fresh nonce each time. */
+async function sealChunk(
+  chunkKey: CryptoKey,
   did: string,
   manifest: ChunkBinding,
   plaintext: Uint8Array,
-): Promise<{ chunks: Uint8Array[]; chunkHashes: string[] }> {
-  const chunkKey = await encryptionKey(key, did, "chunk-key");
-  const chunks: Uint8Array[] = [];
-  const chunkHashes: string[] = [];
-  for (let index = 0; index < manifest.chunkCount; index++) {
-    const padded = random(CHUNK_PLAINTEXT_BYTES);
-    try {
-      padded.set(
-        plaintext.subarray(
-          index * CHUNK_PLAINTEXT_BYTES,
-          (index + 1) * CHUNK_PLAINTEXT_BYTES,
-        ),
-      );
-      const chunk = await seal(
-        padded,
-        chunkKey,
-        aad(did, "chunk", manifest, index),
-      );
-      chunks.push(chunk);
-      chunkHashes.push(await hash(chunk));
-    } finally {
-      padded.fill(0);
-    }
+  index: number,
+): Promise<SealedChunk> {
+  const padded = random(CHUNK_PLAINTEXT_BYTES);
+  try {
+    padded.set(
+      plaintext.subarray(
+        index * CHUNK_PLAINTEXT_BYTES,
+        (index + 1) * CHUNK_PLAINTEXT_BYTES,
+      ),
+    );
+    const bytes = await seal(
+      padded,
+      chunkKey,
+      aad(did, "chunk", manifest, index),
+    );
+    return { bytes, hash: await hash(bytes) };
+  } finally {
+    padded.fill(0);
   }
-  return { chunks, chunkHashes };
 }
 async function sealRoot(
   key: Uint8Array,
@@ -331,47 +299,18 @@ export function resealContainerRoot(
   });
 }
 
-/** Encrypts every bucket chunk afresh. Callers retain ownership of their plaintext and key buffers. */
-export async function encryptContainer(
-  key: Uint8Array,
-  context: ContainerContext,
-  plaintext: Uint8Array,
-  metadata: JsonValue = {},
-): Promise<{
-  root: ContainerEnvelope;
-  chunks: Uint8Array[];
-  manifest: ContainerManifest;
-}> {
-  await sodium.ready;
-  identifier.parse(context.vault);
-  const chunkCount = containerChunkCount(plaintext.length);
-  const manifest: ContainerManifest = {
-    version: 2,
-    vault: context.vault,
-    epoch: context.epoch,
-    generation: encode(random(32)),
-    byteLength: plaintext.length,
-    chunkCount,
-    chunkHashes: [],
-    metadata: z.json().parse(metadata),
-  };
-  epochSchema.parse(context.epoch);
-  const { chunks, chunkHashes } = await encryptChunks(
-    key,
-    context.did,
-    manifest,
-    plaintext,
-  );
-  manifest.chunkHashes = chunkHashes;
-  return { root: await sealRoot(key, context.did, manifest), chunks, manifest };
-}
-
-/** Encrypts a fresh base under a new generation, padded to 2^k − 1 chunks. Callers retain ownership of their plaintext and key buffers. */
+/**
+ * Encrypts a fresh base under a new generation, padded to 2^k − 1 chunks, and
+ * hands each to `store` as it is sealed; what `store` keeps is the base's, so
+ * a chunk its host can't take may be sealed again there (`seal`). Callers
+ * retain ownership of their plaintext and key buffers.
+ */
 export async function encryptContainerBase(
   key: Uint8Array,
   context: ContainerContext,
   plaintext: Uint8Array,
-): Promise<{ base: ContainerBase; chunks: Uint8Array[] }> {
+  store: (seal: () => Promise<SealedChunk>) => Promise<SealedChunk>,
+): Promise<ContainerBase> {
   await sodium.ready;
   identifier.parse(context.vault);
   epochSchema.parse(context.epoch);
@@ -381,13 +320,15 @@ export async function encryptContainerBase(
     chunkCount: baseChunkCount(plaintext.length),
     chunkHashes: [],
   };
-  const { chunks, chunkHashes } = await encryptChunks(
-    key,
-    context.did,
-    { ...context, ...base },
-    plaintext,
-  );
-  return { base: { ...base, chunkHashes }, chunks };
+  const chunkKey = await encryptionKey(key, context.did, "chunk-key");
+  const binding = { ...context, ...base };
+  for (let index = 0; index < base.chunkCount; index++) {
+    const { hash } = await store(() =>
+      sealChunk(chunkKey, context.did, binding, plaintext, index),
+    );
+    base.chunkHashes.push(hash);
+  }
+  return base;
 }
 
 /**
@@ -403,7 +344,7 @@ export async function encryptContainerJournal(
 ): Promise<{
   root: ContainerEnvelope;
   chunk: Uint8Array;
-  manifest: JournaledManifest;
+  manifest: ContainerManifest;
 }> {
   await sodium.ready;
   if (journal.plaintext.length > JOURNAL_PLAINTEXT_BYTES)
@@ -420,7 +361,7 @@ export async function encryptContainerJournal(
     await encryptionKey(key, context.did, "journal-key"),
     aad(context.did, "journal", binding, base.chunkCount),
   );
-  const manifest: JournaledManifest = {
+  const manifest: ContainerManifest = {
     version: 3,
     ...binding,
     byteLength: base.byteLength,
@@ -469,7 +410,7 @@ export async function decryptContainerJournal(
 ): Promise<Uint8Array> {
   await sodium.ready;
   const manifest = validateManifest(untrustedManifest);
-  if (manifest.version !== 3 || chunk.length !== CHUNK_BYTES)
+  if (chunk.length !== CHUNK_BYTES)
     throw new Error("Invalid container journal");
   if ((await hash(chunk)) !== manifest.journal.hash)
     throw new Error("Container journal digest mismatch");

@@ -1,7 +1,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import sodium from "libsodium-wrappers-sumo";
 import { commitmentToAnySecret } from "../../tests/commitment-to-any-secret.ts";
-import { createSeedRecipient } from "./access-v3.ts";
+import { createSeedRecipient } from "./access.ts";
 import {
   codeSymbols,
   createLinkSecret,

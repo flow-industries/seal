@@ -15,7 +15,7 @@ import {
   type PinnedAccess,
   passkeyAdmin,
   type RecipientRef,
-} from "../crypto/access-v3.ts";
+} from "../crypto/access.ts";
 import { signEntry } from "../crypto/authorship.ts";
 import {
   decryptContainerChunks,
@@ -35,10 +35,10 @@ import {
   type SnapshotEntry,
 } from "./vault-snapshot.ts";
 import {
-  AuthVaultTransport,
+  VaultTransport,
   staysJournal,
   transientFailure,
-  type VaultRecordV2,
+  type VaultRecord,
   type VaultTransportRpc,
   vaultBlobSchema,
   vaultRecordSchema,
@@ -58,7 +58,7 @@ async function fixture() {
     "credential",
     vault,
   );
-  let stored: { cid: string; uri: string; value: VaultRecordV2 } | null = null;
+  let stored: { cid: string; uri: string; value: VaultRecord } | null = null;
   const blobs = new Map<string, Uint8Array>();
   let commits = 0;
   let uploads = 0;
@@ -129,7 +129,7 @@ async function fixture() {
 }
 test("SDK missing-vault code supports setup and readback verifies the padded snapshot", async () => {
   const f = await fixture();
-  const adapter = new AuthVaultTransport(f.rpc, { ...f, ...f.state });
+  const adapter = new VaultTransport(f.rpc, { ...f, ...f.state });
   const result = await adapter.writeSnapshot([], null);
   expect(await adapter.readSnapshot()).toEqual({
     cid: result.cid,
@@ -146,7 +146,7 @@ test("SDK missing-vault code supports setup and readback verifies the padded sna
 });
 test("chunk corruption is rejected before snapshot ingest", async () => {
   const f = await fixture();
-  const adapter = new AuthVaultTransport(f.rpc, { ...f, ...f.state });
+  const adapter = new VaultTransport(f.rpc, { ...f, ...f.state });
   await adapter.writeSnapshot([], null);
   const bytes = f.blobs.values().next().value;
   if (!bytes) throw new Error("Missing test chunk");
@@ -164,7 +164,7 @@ test("a removed recipient cannot publish after reading a fresh header", async ()
     [f.admin.recipient, other.recipient],
     f.admin,
   );
-  const writer = new AuthVaultTransport(f.rpc, {
+  const writer = new VaultTransport(f.rpc, {
     ...f,
     ...(await signedVault(
       f.key,
@@ -176,7 +176,7 @@ test("a removed recipient cannot publish after reading a fresh header", async ()
     )),
   });
   await writer.writeSnapshot([], null);
-  const removed = new AuthVaultTransport(f.rpc, {
+  const removed = new VaultTransport(f.rpc, {
     ...f,
     ...shared,
     ownRecipient: {
@@ -194,7 +194,7 @@ test("a removed recipient cannot publish after reading a fresh header", async ()
 
 test("a missing unlocked vault cannot be silently recreated", async () => {
   const f = await fixture();
-  const adapter = new AuthVaultTransport(f.rpc, { ...f, ...f.state });
+  const adapter = new VaultTransport(f.rpc, { ...f, ...f.state });
   await expect(adapter.readSnapshot()).rejects.toThrow(
     "Your notepad is no longer available",
   );
@@ -216,11 +216,11 @@ test.each([
   async (failure) => {
     const f = await fixture();
     const options = { ...f, ...f.state };
-    const adapter = new AuthVaultTransport(f.rpc, options);
+    const adapter = new VaultTransport(f.rpc, options);
     await adapter.writeSnapshot([], null);
     const session = createSession({ owner: f.did, vault: f.vault, key: f.key });
     const runtime = synchronizedRuntime(session, async () => adapter);
-    let replacement: AuthVaultTransport | undefined;
+    let replacement: VaultTransport | undefined;
     const statuses: string[] = [];
     try {
       await runtime.sync?.();
@@ -265,7 +265,7 @@ test.each([
       }
       if (failure === "rotation") {
         const nextKey = await createVaultKey();
-        replacement = new AuthVaultTransport(f.rpc, {
+        replacement = new VaultTransport(f.rpc, {
           ...options,
           key: nextKey,
           epoch: 2,
@@ -302,7 +302,7 @@ test.each(["read", "download"])(
   "a transient %s failure stays unlocked and retries",
   async (stage) => {
     const f = await fixture();
-    const adapter = new AuthVaultTransport(f.rpc, { ...f, ...f.state });
+    const adapter = new VaultTransport(f.rpc, { ...f, ...f.state });
     await adapter.writeSnapshot([], null);
     const session = createSession({ owner: f.did, vault: f.vault, key: f.key });
     const runtime = synchronizedRuntime(session, async () => adapter);
@@ -343,7 +343,7 @@ test.each(["read", "download"])(
 
 test("locking during an awaited commit callback does not return transport success", async () => {
   const f = await fixture();
-  const adapter = new AuthVaultTransport(f.rpc, {
+  const adapter = new VaultTransport(f.rpc, {
     ...f,
     ...f.state,
     onCommitted: async () => {
@@ -357,7 +357,7 @@ test("locking during an awaited commit callback does not return transport succes
 test("relocating only the outer namespace preserves encrypted root, access and snapshot bytes", async () => {
   const f = await fixture();
   const options = { ...f, ...f.state };
-  const writer = new AuthVaultTransport(f.rpc, options);
+  const writer = new VaultTransport(f.rpc, options);
   const entry = {
     id: "encrypted-item",
     recordType: "game.flow.note.item" as const,
@@ -382,7 +382,7 @@ test("relocating only the outer namespace preserves encrypted root, access and s
   expect(relocated.access).toEqual(legacy.access);
   expect(relocated.blobs).toEqual(legacy.blobs);
   current.value = relocated;
-  const reader = new AuthVaultTransport(f.rpc, options);
+  const reader = new VaultTransport(f.rpc, options);
   expect((await reader.readSnapshot()).entries).toEqual([entry]);
   writer.stop();
   reader.stop();
@@ -401,7 +401,7 @@ test.each([
   "an upload failing with %s (%i, Retry-After %p) is a %s sync failure",
   async (code, status, retryAfter, reason) => {
     const f = await fixture();
-    const adapter = new AuthVaultTransport(f.rpc, { ...f, ...f.state });
+    const adapter = new VaultTransport(f.rpc, { ...f, ...f.state });
     f.rpc.upload = async () => {
       throw new NoteTransportError(code, status, retryAfter);
     };
@@ -416,7 +416,7 @@ test.each([
 
 test("a put whose answer never arrives is a connection failure, and the transport sends it once", async () => {
   const f = await fixture();
-  const adapter = new AuthVaultTransport(f.rpc, { ...f, ...f.state });
+  const adapter = new VaultTransport(f.rpc, { ...f, ...f.state });
   const records = f.rpc.records;
   f.rpc.records = async (operation) => {
     const answer = await records(operation);
@@ -495,7 +495,7 @@ describe("through the device transport", () => {
       const device = createNoteDeviceTransport("https://id.test", credentials, {
         fetch: async () => answer(),
       });
-      const adapter = new AuthVaultTransport(
+      const adapter = new VaultTransport(
         { ...f.rpc, upload: (bytes) => device.upload(new Uint8Array(bytes)) },
         { ...f, ...f.state },
       );
@@ -553,7 +553,7 @@ test.each([
   "%s on canonical publication retains encrypted pending edits, bookmarks and local history",
   async (code) => {
     const f = await fixture();
-    const adapter = new AuthVaultTransport(f.rpc, { ...f, ...f.state });
+    const adapter = new VaultTransport(f.rpc, { ...f, ...f.state });
     await adapter.writeSnapshot([], null);
     const session = createSession({ owner: f.did, vault: f.vault, key: f.key });
     const runtime = synchronizedRuntime(session, async () => adapter);
@@ -668,8 +668,8 @@ function patterned(length: number) {
 
 test("an edit over a multi-chunk base uploads only the journal chunk and reads back exactly", async () => {
   const f = await fixture();
-  const writer = new AuthVaultTransport(f.rpc, journalOptions(f));
-  const reader = new AuthVaultTransport(f.rpc, journalOptions(f));
+  const writer = new VaultTransport(f.rpc, journalOptions(f));
+  const reader = new VaultTransport(f.rpc, journalOptions(f));
   try {
     const initial = [entry("a", "1"), entry("b", "1"), ...largeVault()];
     const created = await writer.writeSnapshot(initial, null);
@@ -708,7 +708,7 @@ test("an edit over a multi-chunk base uploads only the journal chunk and reads b
 
 test("a journal past its randomized threshold compacts into a fresh base", async () => {
   const f = await fixture();
-  const adapter = new AuthVaultTransport(f.rpc, journalOptions(f));
+  const adapter = new VaultTransport(f.rpc, journalOptions(f));
   try {
     const base = largeVault();
     let { cid } = await adapter.writeSnapshot(base, null);
@@ -733,7 +733,7 @@ test("a journal past its randomized threshold compacts into a fresh base", async
     expect(compacted.generation).not.toBe(manifest.generation);
     for (const blob of f.stored?.value.blobs ?? [])
       expect(baseBlobs).not.toContainEqual(blob);
-    const reader = new AuthVaultTransport(f.rpc, journalOptions(f));
+    const reader = new VaultTransport(f.rpc, journalOptions(f));
     expect((await reader.readSnapshot()).entries).toEqual(above);
     reader.stop();
     await adapter.writeSnapshot([...above, entry("next", "1")], cid);
@@ -746,7 +746,7 @@ test("a journal past its randomized threshold compacts into a fresh base", async
 
 test("a vault small enough for one journal chunk keeps a single blob", async () => {
   const f = await fixture();
-  const adapter = new AuthVaultTransport(f.rpc, journalOptions(f));
+  const adapter = new VaultTransport(f.rpc, journalOptions(f));
   try {
     let { cid } = await adapter.writeSnapshot([entry("a", "1")], null);
     for (let revision = 2; revision < 5; revision++)
@@ -779,7 +779,7 @@ test.each<{
     const previous = await publishV2(f, entries);
     expect(previous).toMatchObject({ version: 2, chunkCount: v2 });
     expect(f.stored?.value.blobs).toHaveLength(v2);
-    const adapter = new AuthVaultTransport(
+    const adapter = new VaultTransport(
       f.rpc,
       journalOptions(f, f.state.ownRecipient),
     );
@@ -792,7 +792,7 @@ test.each<{
       expect(f.uploads - uploads).toBe(upgraded);
       expect(f.stored?.value.blobs).toHaveLength(upgraded);
       expect((await storedManifest(f)).version).toBe(3);
-      const reader = new AuthVaultTransport(
+      const reader = new VaultTransport(
         f.rpc,
         journalOptions(f, f.state.ownRecipient),
       );
@@ -809,7 +809,7 @@ test.each<{
 
 test("a stale journal or reordered base chunk is rejected and locks the reader", async () => {
   const f = await fixture();
-  const adapter = new AuthVaultTransport(f.rpc, journalOptions(f));
+  const adapter = new VaultTransport(f.rpc, journalOptions(f));
   try {
     const { cid } = await adapter.writeSnapshot(largeVault(), null);
     const first = structuredClone(f.stored);
@@ -830,7 +830,7 @@ test("a stale journal or reordered base chunk is rejected and locks the reader",
         operation.method === "read"
           ? structuredClone(tampered)
           : records(operation);
-      const reader = new AuthVaultTransport(f.rpc, journalOptions(f));
+      const reader = new VaultTransport(f.rpc, journalOptions(f));
       await expect(reader.readSnapshot()).rejects.toThrow(
         "Couldn’t verify your notepad",
       );
@@ -852,16 +852,16 @@ test("two devices converge through journal writes and a CAS conflict keeps both 
   Object.defineProperty(two, "database", {
     value: new VaultDatabase(f.did, `${f.vault}-two`),
   });
-  const setup = new AuthVaultTransport(f.rpc, journalOptions(f));
+  const setup = new VaultTransport(f.rpc, journalOptions(f));
   await setup.writeSnapshot([], null);
   setup.stop();
   const a = new VaultSyncEngine(
     one,
-    new AuthVaultTransport(f.rpc, journalOptions(f, f.state.ownRecipient)),
+    new VaultTransport(f.rpc, journalOptions(f, f.state.ownRecipient)),
   );
   const b = new VaultSyncEngine(
     two,
-    new AuthVaultTransport(f.rpc, journalOptions(f, f.state.ownRecipient)),
+    new VaultTransport(f.rpc, journalOptions(f, f.state.ownRecipient)),
   );
   try {
     const large = patterned(5 * 1024 * 1024);
@@ -903,7 +903,7 @@ test("two devices converge through journal writes and a CAS conflict keeps both 
 
 test("the default writer publishes a journaled root", async () => {
   const f = await fixture();
-  const adapter = new AuthVaultTransport(f.rpc, { ...f, ...f.state });
+  const adapter = new VaultTransport(f.rpc, { ...f, ...f.state });
   try {
     const { cid } = await adapter.writeSnapshot(largeVault(), null);
     expect(await storedManifest(f)).toMatchObject({
@@ -921,8 +921,8 @@ test("the default writer publishes a journaled root", async () => {
 
 test("a rollback's v2 writer keeps publishing v2 while it reads journaled vaults", async () => {
   const f = await fixture();
-  const journal = new AuthVaultTransport(f.rpc, journalOptions(f));
-  const legacy = new AuthVaultTransport(f.rpc, {
+  const journal = new VaultTransport(f.rpc, journalOptions(f));
+  const legacy = new VaultTransport(f.rpc, {
     ...f,
     ...f.state,
     writeJournal: false,
@@ -957,13 +957,13 @@ test("a rollback's v2 writer keeps publishing v2 while it reads journaled vaults
 
 test("permanently deleting a large attachment drops its ciphertext from the live record", async () => {
   const f = await fixture();
-  const setup = new AuthVaultTransport(f.rpc, journalOptions(f));
+  const setup = new VaultTransport(f.rpc, journalOptions(f));
   await setup.writeSnapshot([], null);
   setup.stop();
   const session = createSession({ owner: f.did, vault: f.vault, key: f.key });
   const engine = new VaultSyncEngine(
     session,
-    new AuthVaultTransport(f.rpc, journalOptions(f, f.state.ownRecipient)),
+    new VaultTransport(f.rpc, journalOptions(f, f.state.ownRecipient)),
   );
   try {
     await session.import([
@@ -985,7 +985,7 @@ test("permanently deleting a large attachment drops its ciphertext from the live
       version: 3,
       chunkCount: 0,
     });
-    const reader = new AuthVaultTransport(f.rpc, journalOptions(f));
+    const reader = new VaultTransport(f.rpc, journalOptions(f));
     const removed = (await reader.readSnapshot()).entries.find(
       (value) => value.id === attachment.id,
     );
@@ -1013,13 +1013,13 @@ async function liveBase(f: Awaited<ReturnType<typeof fixture>>) {
 
 test("deleting anything that holds blobs drops its ciphertext at that write, and a short note waits for a compaction", async () => {
   const f = await fixture();
-  const setup = new AuthVaultTransport(f.rpc, journalOptions(f));
+  const setup = new VaultTransport(f.rpc, journalOptions(f));
   await setup.writeSnapshot([], null);
   setup.stop();
   const session = createSession({ owner: f.did, vault: f.vault, key: f.key });
   const engine = new VaultSyncEngine(
     session,
-    new AuthVaultTransport(f.rpc, journalOptions(f, f.state.ownRecipient)),
+    new VaultTransport(f.rpc, journalOptions(f, f.state.ownRecipient)),
   );
   const links = () =>
     (f.stored?.value.blobs ?? []).slice(0, -1).map((blob) => blob.ref.$link);
@@ -1079,13 +1079,13 @@ test("deleting anything that holds blobs drops its ciphertext at that write, and
 
 test("trashing an attachment keeps it, so it stays a journal write", async () => {
   const f = await fixture();
-  const setup = new AuthVaultTransport(f.rpc, journalOptions(f));
+  const setup = new VaultTransport(f.rpc, journalOptions(f));
   await setup.writeSnapshot([], null);
   setup.stop();
   const session = createSession({ owner: f.did, vault: f.vault, key: f.key });
   const engine = new VaultSyncEngine(
     session,
-    new AuthVaultTransport(f.rpc, journalOptions(f, f.state.ownRecipient)),
+    new VaultTransport(f.rpc, journalOptions(f, f.state.ownRecipient)),
   );
   try {
     await session.import([
@@ -1115,7 +1115,7 @@ test("trashing an attachment keeps it, so it stays a journal write", async () =>
 
 test("re-deleting what a base already tombstoned stays a journal write", async () => {
   const f = await fixture();
-  const adapter = new AuthVaultTransport(f.rpc, journalOptions(f));
+  const adapter = new VaultTransport(f.rpc, journalOptions(f));
   try {
     const tombstone = (revision: string): SnapshotEntry => ({
       ...entry("gone", revision),
@@ -1139,13 +1139,13 @@ test("re-deleting what a base already tombstoned stays a journal write", async (
 
 test("editing a long note over a quarter of the base uploads one journal chunk", async () => {
   const f = await fixture();
-  const setup = new AuthVaultTransport(f.rpc, journalOptions(f));
+  const setup = new VaultTransport(f.rpc, journalOptions(f));
   await setup.writeSnapshot([], null);
   setup.stop();
   const session = createSession({ owner: f.did, vault: f.vault, key: f.key });
   const engine = new VaultSyncEngine(
     session,
-    new AuthVaultTransport(f.rpc, journalOptions(f, f.state.ownRecipient)),
+    new VaultTransport(f.rpc, journalOptions(f, f.state.ownRecipient)),
   );
   try {
     await session.import([{ path: "kept.bin", bytes: patterned(2_500_000) }]);
@@ -1187,7 +1187,7 @@ test("editing a long note over a quarter of the base uploads one journal chunk",
     });
     const follower = new VaultSyncEngine(
       reader,
-      new AuthVaultTransport(f.rpc, journalOptions(f, f.state.ownRecipient)),
+      new VaultTransport(f.rpc, journalOptions(f, f.state.ownRecipient)),
     );
     expect((await follower.sync()).blocked).toBeUndefined();
     expect(await reader.open(long)).toBe("d".repeat(950_000));
@@ -1202,7 +1202,7 @@ test("editing a long note over a quarter of the base uploads one journal chunk",
 
 test("superseding over a quarter of the base compacts even while the journal stays small", async () => {
   const f = await fixture();
-  const adapter = new AuthVaultTransport(f.rpc, journalOptions(f));
+  const adapter = new VaultTransport(f.rpc, journalOptions(f));
   try {
     const base = filler("large", "1", 8_000_000);
     const superseding = (count: number) =>
@@ -1228,7 +1228,7 @@ test("superseding over a quarter of the base compacts even while the journal sta
 
 test("a write that fits a smaller blob count compacts into it", async () => {
   const f = await fixture();
-  const adapter = new AuthVaultTransport(f.rpc, journalOptions(f));
+  const adapter = new VaultTransport(f.rpc, journalOptions(f));
   try {
     const base = filler("large", "1", 12_800_000);
     const { cid } = await adapter.writeSnapshot(base, null);
@@ -1330,10 +1330,10 @@ test("a compaction that can't fit beside its old base under the managed quota wa
 
 test("an access change over a vault past the decode limit stays a journal write", async () => {
   const f = await fixture();
-  const seeded = new AuthVaultTransport(f.rpc, journalOptions(f));
+  const seeded = new VaultTransport(f.rpc, journalOptions(f));
   await seeded.writeSnapshot(largeVault(), null);
   seeded.stop();
-  const reader = new AuthVaultTransport(f.rpc, journalOptions(f));
+  const reader = new VaultTransport(f.rpc, journalOptions(f));
   const { cid, entries } = await reader.readSnapshot();
   const over = reader.verifiedBase();
   reader.stop();
@@ -1341,7 +1341,7 @@ test("an access change over a vault past the decode limit stays a journal write"
   const [first] = entries;
   const stamp = first && over.base.stamps.get(first.id);
   if (!first || !stamp) throw new Error("Missing stamp");
-  const writer = new AuthVaultTransport(f.rpc, {
+  const writer = new VaultTransport(f.rpc, {
     ...journalOptions(f),
     over: {
       cid,
@@ -1364,14 +1364,14 @@ test("an access change over a vault past the decode limit stays a journal write"
 
 test("a writer handed a base for another record doesn't reuse it", async () => {
   const f = await fixture();
-  const seeded = new AuthVaultTransport(f.rpc, journalOptions(f));
+  const seeded = new VaultTransport(f.rpc, journalOptions(f));
   await seeded.writeSnapshot(largeVault(), null);
   seeded.stop();
-  const reader = new AuthVaultTransport(f.rpc, journalOptions(f));
+  const reader = new VaultTransport(f.rpc, journalOptions(f));
   const { cid, entries } = await reader.readSnapshot();
   const over = reader.verifiedBase();
   reader.stop();
-  const writer = new AuthVaultTransport(f.rpc, { ...journalOptions(f), over });
+  const writer = new VaultTransport(f.rpc, { ...journalOptions(f), over });
   await expect(writer.writeSnapshot(entries, "other")).rejects.toMatchObject({
     reason: "conflict",
   });
@@ -1388,7 +1388,7 @@ test("both writers refuse a snapshot no reader can decode before uploading anyth
     envelope: { version: 1 as const, nonce: "nonce", ciphertext },
   }));
   for (const writeJournal of [false, true]) {
-    const adapter = new AuthVaultTransport(f.rpc, {
+    const adapter = new VaultTransport(f.rpc, {
       ...journalOptions(f),
       writeJournal,
     });
@@ -1403,7 +1403,7 @@ test("both writers refuse a snapshot no reader can decode before uploading anyth
 }, 120_000);
 test("content writes reuse the access slots byte for byte and an access change re-randomizes them", async () => {
   const f = await fixture();
-  const adapter = new AuthVaultTransport(f.rpc, { ...f, ...f.state });
+  const adapter = new VaultTransport(f.rpc, { ...f, ...f.state });
   const first = await adapter.writeSnapshot([], null);
   const before = structuredClone(f.stored?.value);
   const second = await adapter.writeSnapshot([], first.cid);
@@ -1416,7 +1416,7 @@ test("content writes reuse the access slots byte for byte and an access change r
     new Uint8Array(32).fill(3),
     "device",
   );
-  const changed = new AuthVaultTransport(f.rpc, {
+  const changed = new VaultTransport(f.rpc, {
     ...f,
     ...(await signedVault(
       f.key,
@@ -1455,7 +1455,7 @@ test("a statement from an unpinned signer locks the reader, and accepted changes
     f.did,
   );
   const pins: PinnedAccess[] = [];
-  const reader = new AuthVaultTransport(f.rpc, {
+  const reader = new VaultTransport(f.rpc, {
     ...f,
     ...f.state,
     onPinned: ({ pinned }) => {
@@ -1463,7 +1463,7 @@ test("a statement from an unpinned signer locks the reader, and accepted changes
     },
   });
   const publish = async (state: Awaited<ReturnType<typeof signedVault>>) => {
-    const writer = new AuthVaultTransport(f.rpc, { ...f, ...state });
+    const writer = new VaultTransport(f.rpc, { ...f, ...state });
     await writer.writeSnapshot([], f.stored?.cid ?? null);
     writer.stop();
   };
@@ -1519,7 +1519,7 @@ test("a pin that fails to persist is not adopted and is offered again on the nex
   const f = await fixture();
   const attempts: PinnedAccess[] = [];
   let failing = true;
-  const reader = new AuthVaultTransport(f.rpc, {
+  const reader = new VaultTransport(f.rpc, {
     ...f,
     ...f.state,
     onPinned: ({ pinned }) => {
@@ -1538,7 +1538,7 @@ test("a pin that fails to persist is not adopted and is offered again on the nex
     "change",
     2,
   );
-  const writer = new AuthVaultTransport(f.rpc, { ...f, ...added });
+  const writer = new VaultTransport(f.rpc, { ...f, ...added });
   await writer.writeSnapshot([], null);
   writer.stop();
   await expect(reader.readSnapshot()).rejects.toThrow(
@@ -1553,7 +1553,7 @@ test("a pin that fails to persist is not adopted and is offered again on the nex
 
 /** A PDS whose `device` writer is held to Flow ID's device-token rule: CAS first, then byte-identical slots. */
 function deviceRulePds(did: string) {
-  let stored: { cid: string; uri: string; value: VaultRecordV2 } | null = null;
+  let stored: { cid: string; uri: string; value: VaultRecord } | null = null;
   const blobs = new Map<string, Uint8Array>();
   let commits = 0;
   const violations: (string | null)[] = [];
@@ -1636,13 +1636,13 @@ test("journal writes by a device token keep the slots byte-identical across jour
     2,
   );
   const pds = deviceRulePds(did);
-  const adminWriter = new AuthVaultTransport(pds.browser, {
+  const adminWriter = new VaultTransport(pds.browser, {
     key,
     did,
     ...enrolled,
     writeJournal: true,
   });
-  const device = new AuthVaultTransport(pds.device, {
+  const device = new VaultTransport(pds.device, {
     key,
     did,
     ...enrolled,
@@ -1671,7 +1671,7 @@ test("journal writes by a device token keep the slots byte-identical across jour
     );
     expect(journaled?.blobs.at(-1)).not.toEqual(base.blobs.at(-1));
     const stale = pds.stored?.cid ?? null;
-    const reader = new AuthVaultTransport(pds.browser, {
+    const reader = new VaultTransport(pds.browser, {
       key,
       did,
       ...enrolled,
@@ -1679,7 +1679,7 @@ test("journal writes by a device token keep the slots byte-identical across jour
     });
     const current = await reader.readSnapshot();
     reader.stop();
-    const changer = new AuthVaultTransport(pds.browser, {
+    const changer = new VaultTransport(pds.browser, {
       key,
       did,
       ...(await signedVault(
@@ -1725,11 +1725,11 @@ test("journal writes by a device token keep the slots byte-identical across jour
 test("entry signatures round-trip in both formats, and a signature added to a held revision reaches the journal", async () => {
   for (const writeJournal of [false, true]) {
     const f = await fixture();
-    const writer = new AuthVaultTransport(f.rpc, {
+    const writer = new VaultTransport(f.rpc, {
       ...journalOptions(f),
       writeJournal,
     });
-    const reader = new AuthVaultTransport(f.rpc, journalOptions(f));
+    const reader = new VaultTransport(f.rpc, journalOptions(f));
     try {
       const bare = entry("signed", "1");
       const author = await signEntry(

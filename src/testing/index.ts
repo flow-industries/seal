@@ -1,5 +1,5 @@
 /**
- * Flow ID, its PDS and an approving passkey browser, all in memory, so a
+ * NOTE's server, the account's host and an approving passkey browser, all in memory, so a
  * plugin or agent can run a whole device link, then sync against a vault,
  * without a server. Synthetic keys only; nothing here is for production.
  * The types below are the kit's whole supported surface.
@@ -10,21 +10,23 @@ import * as kit from "./kit.ts";
 export { TEST_DID, TEST_HOST, TEST_VAULT_URI } from "./kit.ts";
 
 /**
- * Flow ID's device grant and NOTE transport, and the PDS behind them.
- * Device-token puts follow Flow ID's rule: compare-and-swap, with access
- * byte-identical to the record they replace.
+ * NOTE's server and the account's host behind it. A device's writes follow
+ * the server's rule: compare-and-swap, with access byte-identical to the
+ * record they replace.
  */
-export interface FakeFlowId {
-  /** Answers as Flow ID does: pass it as `DeviceOptions.fetch`, with `TEST_HOST` as the host. */
+export interface FakeNote {
+  /** Answers as both, and as the did:plc directory: pass it as `DeviceOptions.fetch`, with `TEST_HOST` as the host. */
   fetch(url: string, init: RequestInit): Promise<Response>;
   /** Every rule a device broke, such as rewriting access; empty while each one behaves. */
   readonly violations: readonly string[];
-  /** Flow ID revokes every device: their tokens stop and refreshes are refused. */
+  /** Every device is unlinked: their tokens stop and refreshes are refused. */
   revokeAll(): void;
+  /** Withdraws or restores NOTE's permission to save for the account; while withdrawn, devices still read. */
+  setConnected(value: boolean): void;
 }
-/** A passkey's browser, which created a vault on `flowId` and approves devices for it. */
+/** A passkey's browser, which created a vault on `note` and approves devices for it. */
 export interface AdminBrowser {
-  readonly flowId: FakeFlowId;
+  readonly note: FakeNote;
 }
 /** A note in the admin's notepad. */
 export interface AdminNote {
@@ -35,7 +37,7 @@ export interface AdminNote {
   revision?: string;
   digest?: string;
 }
-/** The admin's own notepad over the vault, syncing with the fake PDS. */
+/** The admin's own notepad over the vault, syncing with the fake host. */
 export interface AdminNotepad {
   read(): Promise<{ notes: AdminNote[]; folders: string[] }>;
   /** Saves as the passkey typed it: the admin signs it, so its MDX runs on the devices that passkey linked. */
@@ -49,7 +51,7 @@ export interface MemoryStore<T> {
   write(value: T): Promise<void>;
 }
 
-const flowIds = new WeakMap<FakeFlowId, kit.FakeFlowId>();
+const fakes = new WeakMap<FakeNote, kit.FakeNote>();
 const browsers = new WeakMap<AdminBrowser, kit.AdminBrowser>();
 function browserOf(admin: AdminBrowser): kit.AdminBrowser {
   const browser = browsers.get(admin);
@@ -57,24 +59,25 @@ function browserOf(admin: AdminBrowser): kit.AdminBrowser {
   return browser;
 }
 
-/** A fresh Flow ID and PDS, holding no vault until `adminBrowser` creates one. */
-export function fakeFlowId(): FakeFlowId {
-  const flowId = kit.fakeFlowId();
-  const handle: FakeFlowId = {
-    fetch: flowId.fetch,
-    violations: flowId.violations,
-    revokeAll: flowId.revokeAll,
+/** A fresh server and host, holding no vault until `adminBrowser` creates one. */
+export function fakeNote(): FakeNote {
+  const note = kit.fakeNote();
+  const handle: FakeNote = {
+    fetch: note.fetch,
+    violations: note.violations,
+    revokeAll: note.revokeAll,
+    setConnected: note.setConnected,
   };
-  flowIds.set(handle, flowId);
+  fakes.set(handle, note);
   return handle;
 }
 
-/** A passkey's browser that creates a new vault on `flowId`. */
-export async function adminBrowser(flowId: FakeFlowId): Promise<AdminBrowser> {
-  const note = flowIds.get(flowId);
-  if (!note) throw new Error("Not a fake Flow ID from fakeFlowId()");
-  const handle: AdminBrowser = { flowId };
-  browsers.set(handle, await kit.adminBrowser(note));
+/** A passkey's browser that creates a new vault on `note`. */
+export async function adminBrowser(note: FakeNote): Promise<AdminBrowser> {
+  const fake = fakes.get(note);
+  if (!fake) throw new Error("Not a fake from fakeNote()");
+  const handle: AdminBrowser = { note };
+  browsers.set(handle, await kit.adminBrowser(fake));
   return handle;
 }
 
@@ -110,7 +113,7 @@ export async function openAdminVault(
 /**
  * Re-signs access with the admins alone, keeping the notes, so every linked
  * device loses its slot: its next open throws `AccessRemovedError` and a
- * running one locks on its next sync. Call `flowId.revokeAll()` as well to
+ * running one locks on its next sync. Call `note.revokeAll()` as well to
  * revoke the devices' tokens, as a real removal does.
  */
 export function dropDevices(admin: AdminBrowser): Promise<void> {

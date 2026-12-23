@@ -7,8 +7,8 @@ import {
   createAccessHeader,
   createAccessRecipient,
   unwrapAccessKey,
-  v2PrfInput,
-} from "./access-v2.ts";
+  prfInput,
+} from "./slots.ts";
 
 const did = "did:plc:owner";
 const prf = new Uint8Array(32).fill(7);
@@ -97,8 +97,8 @@ test("PRF, credential, DID, salt and slot context each gate access", async () =>
       did,
     ),
   ).rejects.toThrow();
-  expect(await v2PrfInput()).toHaveLength(32);
-  expect(await v2PrfInput()).toEqual(await v2PrfInput());
+  expect(await prfInput()).toHaveLength(32);
+  expect(await prfInput()).toEqual(await prfInput());
 });
 
 test("removed recipient and its old decrypted registry cannot unwrap a rotated key", async () => {

@@ -9,11 +9,11 @@ import {
   passkeyAdmin,
   seedSigningKey,
   type VaultRecipient,
-} from "../crypto/access-v3.ts";
+} from "../crypto/access.ts";
 import type { EntrySigner } from "../crypto/authorship.ts";
 import { createVaultKey } from "../crypto/index.ts";
 import type { SnapshotEntry } from "../sync/vault-snapshot.ts";
-import { AuthVaultTransport } from "../sync/vault-transport.ts";
+import { VaultTransport } from "../sync/vault-transport.ts";
 import { VaultDatabase } from "../vault/storage.ts";
 import { unlockVault } from "./unlock.ts";
 
@@ -76,7 +76,7 @@ async function world(tag: string) {
       sequence === 1 ? "create" : "change",
       sequence,
     );
-    const writer = new AuthVaultTransport(pds.rpc, {
+    const writer = new VaultTransport(pds.rpc, {
       key,
       did: owner,
       ...forged,

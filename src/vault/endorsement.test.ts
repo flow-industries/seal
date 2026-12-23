@@ -10,7 +10,7 @@ import {
   createSeedRecipient,
   passkeyAdmin,
   seedSigningKey,
-} from "../crypto/access-v3.ts";
+} from "../crypto/access.ts";
 import type { EntrySigner } from "../crypto/authorship.ts";
 import { mentionLinkEdit } from "../links/edits.ts";
 import { createLinkIndex, noteReferences } from "../links/index.ts";

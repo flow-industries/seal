@@ -2,34 +2,39 @@ import { z } from "zod";
 import {
   accessHeaderCommitment,
   accessSlotsSchema,
-} from "../crypto/access-v2.ts";
+} from "../crypto/slots.ts";
+import {
+  NoteError,
+  type ProviderLimit,
+  VAULT_COLLECTION,
+  vaultUri,
+} from "../note/types.ts";
 import {
   acceptAccess,
   accessSaltFor,
   listsRecipient,
+  type AccessMetadata,
+  accessMetadataSchema,
   type PinnedAccess,
   type RecipientRef,
-  rootMetadataSchema,
   type VaultAccess,
-} from "../crypto/access-v3.ts";
+} from "../crypto/access.ts";
 import {
   baseChunkCount,
   CHUNK_BYTES,
   type ContainerBase,
   type ContainerManifest,
   containerBlobCount,
-  containerChunkCount,
   decryptContainerChunks,
   decryptContainerJournal,
   decryptContainerRoot,
-  encryptContainer,
   encryptContainerBase,
   encryptContainerJournal,
   JOURNAL_PLAINTEXT_BYTES,
-  type JsonValue,
   MAX_CHUNKS,
   ROOT_BYTES,
   resealContainerRoot,
+  type SealedChunk,
 } from "../crypto/container.ts";
 import { SyncFailure } from "./records.ts";
 import {
@@ -49,18 +54,9 @@ import {
   type VaultSnapshotTransport,
 } from "./vault-snapshot.ts";
 
-/**
- * Every reader of journaled (v3) roots shipped before this writer, so rolling
- * back to the release before it lands on a client that reads them and writes v2.
- */
-const WRITE_JOURNAL = true;
 const MIN_SUPERSEDED_BYTES = 1024 * 1024;
-/**
- * A new base is charged beside the record it replaces until the `put`, and the
- * managed PDS counts both against this quota. It copies `STORAGE_LIMIT_BYTES` in
- * auth's managed-pds, so raising that means raising this.
- */
-export const MANAGED_QUOTA_BYTES = 512_000_000;
+/** How often one chunk is sealed before a host that keeps taking it for another file type stops the sync. */
+const SEAL_ATTEMPTS = 5;
 const TOO_LARGE = "Notepad too large to sync";
 
 const opaque = z.string().min(1).max(512);
@@ -74,7 +70,7 @@ export const vaultBlobSchema = z
   .strict();
 export const vaultRecordSchema = z
   .object({
-    $type: z.literal("industries.flow.note.vault"),
+    $type: z.literal(VAULT_COLLECTION),
     version: z.literal(2),
     accessSalt: z.string().length(43),
     access: accessSlotsSchema,
@@ -89,21 +85,37 @@ export const vaultRecordSchema = z
   })
   .strict()
   .refine((record) => (record.blobs.length & (record.blobs.length - 1)) === 0);
-export type VaultRecordV2 = z.infer<typeof vaultRecordSchema>;
-/**
- * Two independent "version 3" formats meet in the root, and either may appear
- * without the other: `manifest.version` 3 is a journaled container (base plus
- * journal chunk), and `metadata.version` 3 is signed access (a statement whose
- * salt the header must carry; unsigned metadata has no version).
- */
+export type VaultRecord = z.infer<typeof vaultRecordSchema>;
+const recordCid = z.object({ uri: opaque, cid: opaque });
+export const storedVaultSchema = recordCid.extend({ value: vaultRecordSchema });
+/** The vault record as the person's server holds it. */
+export type StoredVault = z.infer<typeof storedVaultSchema>;
+export const vaultUploadSchema = z.object({ blob: vaultBlobSchema });
+export const vaultWriteSchema = recordCid;
+export interface VaultReader {
+  /** The stored record, or null only when the account has none. */
+  read(signal?: AbortSignal): Promise<StoredVault | null>;
+  download(cid: string, signal?: AbortSignal): Promise<Uint8Array>;
+}
+export interface VaultWriter {
+  upload(
+    bytes: Uint8Array<ArrayBuffer>,
+  ): Promise<z.infer<typeof vaultUploadSchema>>;
+  /** One compare-and-swap write; null `swapRecord` only creates. */
+  put(
+    record: VaultRecord,
+    swapRecord: string | null,
+  ): Promise<z.infer<typeof vaultWriteSchema>>;
+}
+export type VaultTransportRpc = VaultReader & VaultWriter;
+/** The verified root of `record`: its container manifest, and the signed access whose salt its header carries. */
 export async function readVerifiedVaultRoot(
   key: Uint8Array,
   did: string,
-  record: VaultRecordV2,
+  record: VaultRecord,
 ) {
   const manifest = await decryptContainerRoot(key, { did }, record.root);
-  const metadata = rootMetadataSchema.parse(manifest.metadata);
-  const signedAccess = "version" in metadata;
+  const metadata = accessMetadataSchema.parse(manifest.metadata);
   if (
     metadata.accessCommitment !==
       (await accessHeaderCommitment({
@@ -112,13 +124,12 @@ export async function readVerifiedVaultRoot(
       })) ||
     containerBlobCount(manifest) !== record.blobs.length ||
     metadata.recipients.length > record.access.length ||
-    (signedAccess &&
-      (metadata.epoch !== manifest.epoch ||
-        (await accessSaltFor(metadata, {
-          did,
-          vault: manifest.vault,
-          epoch: manifest.epoch,
-        })) !== record.accessSalt))
+    metadata.epoch !== manifest.epoch ||
+    (await accessSaltFor(metadata, {
+      did,
+      vault: manifest.vault,
+      epoch: manifest.epoch,
+    })) !== record.accessSalt
   )
     throw new Error("Vault header authentication failed");
   return { manifest, metadata };
@@ -126,7 +137,7 @@ export async function readVerifiedVaultRoot(
 /** The verified base a journal write may reuse. */
 export interface JournalBase {
   base: ContainerBase;
-  blobs: VaultRecordV2["blobs"];
+  blobs: VaultRecord["blobs"];
   stamps: ReadonlyMap<string, EntryStamp>;
   compactAt: number;
 }
@@ -148,47 +159,20 @@ interface VerifiedRecord {
   /** The statement this device accepted; it moves only after `onPinned` persists it. */
   pinned: PinnedAccess | null;
   base: JournalBase | null;
-  /** How many blobs the record at `cid` holds. */
-  blobs: number;
 }
-async function openVaultSnapshot(
-  key: Uint8Array,
-  did: string,
-  manifest: ContainerManifest,
-  chunks: Uint8Array[],
-): Promise<{ base: SnapshotEntry[]; entries: SnapshotEntry[] }> {
-  if (chunks.length !== containerBlobCount(manifest))
-    throw new Error("Incomplete vault chunks");
-  const plaintext = await decryptContainerChunks(
-    key,
-    { did },
-    manifest,
-    chunks.slice(0, manifest.chunkCount),
-  );
-  let journal: Uint8Array | undefined;
-  try {
-    const journaled = manifest.version === 3;
-    const base =
-      journaled && manifest.byteLength === 0 ? [] : decodeSnapshot(plaintext);
-    if (!journaled) return { base, entries: base };
-    journal = await decryptContainerJournal(
-      key,
-      { did },
-      manifest,
-      chunks[manifest.chunkCount],
-    );
-    const changes = decodeJournal(journal);
-    if (
-      changes.entries.length + changes.removed.length !==
-      manifest.journal.entries
-    )
-      throw new Error("Vault journal count mismatch");
-    return { base, entries: applyJournal(base, changes) };
-  } finally {
-    plaintext.fill(0);
-    journal?.fill(0);
-  }
+/**
+ * What the last read opened, named by the hashes its authenticated root gave
+ * them, never by a name the server chose. A later read of the same chunks
+ * takes them from here instead of downloading them again.
+ */
+interface HeldSnapshot {
+  base: string;
+  baseEntries: SnapshotEntry[];
+  journal: string;
+  entries: SnapshotEntry[];
 }
+const baseName = ({ generation, chunkHashes }: ContainerBase) =>
+  JSON.stringify([generation, chunkHashes]);
 /** Uniform in the journal chunk's upper half. It varies when one compaction lands; over many compactions the average change rate still shows. */
 function compactionPoint(): number {
   const [sample = 0] = crypto.getRandomValues(new Uint32Array(1));
@@ -202,9 +186,7 @@ function compactionPoint(): number {
  * would drop to a smaller blob count, so deleted blobs and their quota never
  * wait on journal growth alone; a deleted note short enough to inline does wait.
  * While the change fits, a vault keeps journaling if compacting would leave it
- * too large to decode, or if its record fits the managed quota but a new base
- * beside it wouldn't: one delete must not stop sync there. A record past that
- * quota can only be on a self-hosted PDS, so it compacts as usual.
+ * too large to decode: one delete must not stop sync there.
  */
 export function staysJournal(
   base: Pick<JournalBase, "base" | "compactAt">,
@@ -214,20 +196,13 @@ export function staysJournal(
 ): boolean {
   if (journalBytes > JOURNAL_PLAINTEXT_BYTES) return false;
   if (footprint.snapshotBytes > limit) return true;
-  const blobs = base.base.chunkCount + 1;
-  const compacted = baseChunkCount(footprint.snapshotBytes);
-  if (
-    blobs * CHUNK_BYTES <= MANAGED_QUOTA_BYTES &&
-    (blobs + compacted + 1) * CHUNK_BYTES > MANAGED_QUOTA_BYTES
-  )
-    return true;
   return !(
     footprint.erasesBlobs ||
     journalBytes > base.compactAt ||
     footprint.superseded >
       Math.max(base.base.byteLength / 4, MIN_SUPERSEDED_BYTES) ||
     footprint.snapshotBytes <= JOURNAL_PLAINTEXT_BYTES ||
-    compacted < base.base.chunkCount
+    baseChunkCount(footprint.snapshotBytes) < base.base.chunkCount
   );
 }
 function encodeWritableSnapshot(entries: SnapshotEntry[]): Uint8Array {
@@ -236,36 +211,6 @@ function encodeWritableSnapshot(entries: SnapshotEntry[]): Uint8Array {
   plaintext.fill(0);
   throw new SyncFailure("too-large", TOO_LARGE);
 }
-/** Needing exactly 32 chunks, a journaled base couldn't compact beside itself on the managed PDS, while a v2 container can rewrite beside itself. */
-function keepsContainer(bytes: number): boolean {
-  return (
-    2 * (baseChunkCount(bytes) + 1) * CHUNK_BYTES > MANAGED_QUOTA_BYTES &&
-    2 * containerChunkCount(bytes) * CHUNK_BYTES <= MANAGED_QUOTA_BYTES
-  );
-}
-/** The blobs a compaction of a snapshot this size uploads. */
-function compactionBlobs(bytes: number): number {
-  if (keepsContainer(bytes)) return containerChunkCount(bytes);
-  if (bytes <= JOURNAL_PLAINTEXT_BYTES) return 1;
-  return baseChunkCount(bytes) + 1;
-}
-export type VaultOperation =
-  | { method: "read"; collection: "industries.flow.note.vault"; rkey: "vault" }
-  | {
-      method: "put";
-      collection: "industries.flow.note.vault";
-      rkey: "vault";
-      record: VaultRecordV2;
-      swapRecord: string | null;
-    };
-export interface VaultTransportRpc {
-  // biome-ignore lint/plugin: SDK values are validated at this boundary.
-  records(operation: VaultOperation): Promise<unknown>;
-  // biome-ignore lint/plugin: SDK values are validated at this boundary.
-  upload(bytes: Uint8Array): Promise<unknown>;
-  // biome-ignore lint/plugin: SDK values are validated at this boundary.
-  download(cid: string): Promise<unknown>;
-}
 export interface VaultTransportOptions {
   key: Uint8Array;
   did: string;
@@ -273,42 +218,42 @@ export interface VaultTransportOptions {
   epoch: number;
   /** Written verbatim by every content write; only an unlock-time access change replaces it. */
   access: VaultAccess;
-  /** Null only before a device has accepted any signed statement. */
+  /** Null for a reader that judges nothing: whoever opened it already verified the statement. */
   pinned: PinnedAccess | null;
   ownRecipient?: RecipientRef;
-  /** Overrides the release-wide journal switch; tests exercise both formats with it. */
-  writeJournal?: boolean;
   /** What a reader verified at the record this writer's access change replaces. */
   over?: VerifiedBase | null;
-  /** The account's quota when Flow hosts this PDS; any other PDS has its own limits. */
-  quotaBytes?: number;
   onCommitted?: (value: {
-    record: VaultRecordV2;
+    record: VaultRecord;
     cid: string;
   }) => Promise<void> | void;
   /** Persists a newly accepted statement before the transport adopts it; the read fails if this throws. */
   onPinned?: (value: {
     pinned: PinnedAccess;
-    record: VaultRecordV2;
+    record: VaultRecord;
     cid: string;
   }) => Promise<void> | void;
 }
 const failureReasons = new Map<string, SyncFailure["reason"]>([
   ["CONFLICT", "conflict"],
-  ["QUOTA", "quota"],
   ["RATE_LIMITED", "rate-limited"],
-  ["CONSENT_REQUIRED", "consent"],
-  ["RECONNECT_REQUIRED", "consent"],
-  ["ACCOUNT_CHANGED", "consent"],
+  ["SIGN_IN_REQUIRED", "reconnect"],
+  ["RECONNECT_REQUIRED", "reconnect"],
+  ["ACCOUNT_CHANGED", "reconnect"],
   ["CONNECTION_LOST", "connection"],
   ["UPLOAD_INCOMPLETE", "connection"],
   ["UPLOAD_BUSY", "busy"],
 ]);
-/** A failure that trying again later may pass: the connection to Flow ID failed, or Flow ID was busy. */
+const limitReasons: Record<ProviderLimit, SyncFailure["reason"]> = {
+  size: "host-size",
+  quota: "quota",
+  rate: "rate-limited",
+};
+/** A failure that trying again later may pass: the connection failed, or NOTE was busy. */
 export type TransientFailure = "connection" | "busy";
 /**
- * `connection` or `busy` when `error`, an SDK transport error or a
- * `SyncFailure`, says the connection to Flow ID failed or Flow ID was busy.
+ * `connection` or `busy` when `error`, a `NoteError` or a `SyncFailure`,
+ * says the connection failed or NOTE was busy.
  * Neither is a refusal, so the same request may pass later.
  */
 export function transientFailure(
@@ -318,16 +263,16 @@ export function transientFailure(
   const reason =
     error instanceof SyncFailure
       ? error.reason
-      : failureReasons.get(
-          z.object({ code: z.string() }).safeParse(error).data?.code ?? "",
-        );
+      : error instanceof NoteError
+        ? failureReasons.get(error.code)
+        : undefined;
   return reason === "connection" || reason === "busy" ? reason : undefined;
 }
-export class AuthVaultTransport implements VaultSnapshotTransport {
+export class VaultTransport implements VaultSnapshotTransport {
   readonly version = 2;
   private key: Uint8Array;
   private verified: VerifiedRecord;
-  private writesJournal: boolean;
+  private held: HeldSnapshot | null = null;
   private stopped = false;
   private rpc: VaultTransportRpc;
   private options: VaultTransportOptions;
@@ -340,14 +285,13 @@ export class AuthVaultTransport implements VaultSnapshotTransport {
       access: structuredClone(options.access),
       pinned: structuredClone(options.pinned),
       base: options.over?.base ?? null,
-      blobs: options.over ? options.over.base.blobs.length + 1 : 0,
     };
-    this.writesJournal = options.writeJournal ?? WRITE_JOURNAL;
   }
   stop(): void {
     this.stopped = true;
     this.key.fill(0);
     this.verified = { ...this.verified, base: null };
+    this.held = null;
   }
   private active(): void {
     if (this.stopped) throw new Error("Vault locked");
@@ -371,74 +315,42 @@ export class AuthVaultTransport implements VaultSnapshotTransport {
       throw new VaultAccessError("Couldn’t verify your notepad. Unlock again.");
     }
   }
-  private async request(
-    // biome-ignore lint/plugin: The SDK response is parsed by its operation-specific caller.
-    run: () => Promise<unknown>,
-    missing = false,
-    // biome-ignore lint/plugin: The operation-specific caller parses this SDK boundary response.
-  ): Promise<unknown> {
+  /** Runs one request; its refusal becomes the `SyncFailure` sync understands, or locks the vault when nothing can pass. */
+  private async request<T>(run: () => Promise<T>): Promise<T> {
     this.active();
     try {
       const value = await run();
-      const failure = z.object({ code: z.string() }).safeParse(value);
-      if (failure.success) throw failure.data;
       this.active();
       return value;
     } catch (error) {
-      const code = z.object({ code: z.string() }).safeParse(error);
-      if (
-        missing &&
-        code.success &&
-        ["NOTE_NOT_FOUND", "NOT_FOUND", "RECORD_NOT_FOUND"].includes(
-          code.data.code,
-        )
-      )
-        return null;
-      if (!code.success) throw error;
-      // Flow ID refuses a revoked device's refresh with INVALID_GRANT; retrying can't help.
-      if (
-        code.data.code === "INVALID_RESPONSE" ||
-        code.data.code === "INVALID_GRANT"
-      ) {
+      if (!(error instanceof NoteError)) throw error;
+      // NOTE refuses an unlinked device's refresh with INVALID_GRANT; retrying can't help.
+      if (error.code === "INVALID_RESPONSE" || error.code === "INVALID_GRANT") {
         this.stop();
         throw new VaultAccessError(
           "Couldn’t verify your notepad. Unlock again.",
         );
       }
       throw new SyncFailure(
-        failureReasons.get(code.data.code) ?? "offline",
+        (error.reason && limitReasons[error.reason]) ??
+          failureReasons.get(error.code) ??
+          "offline",
         "Encrypted sync unavailable",
-        z.object({ retryAfter: z.number() }).safeParse(error).data?.retryAfter,
+        { retryAfter: error.retryAfter, detail: error.detail, cause: error },
       );
     }
   }
   /** The current record and its verified root, for this vault at this epoch. */
   private async readRoot() {
-    const value = await this.request(
-      () =>
-        this.rpc.records({
-          method: "read",
-          collection: "industries.flow.note.vault",
-          rkey: "vault",
-        }),
-      true,
-    );
-    if (value === null) {
+    const stored = await this.request(() => this.rpc.read());
+    if (stored === null) {
       this.stop();
       throw new VaultAccessError(
         "Your notepad is no longer available. Unlock again.",
       );
     }
-    const stored = await this.verifyRemote(() =>
-      z
-        .object({ cid: opaque, uri: opaque, value: vaultRecordSchema })
-        .parse(value),
-    );
     const { manifest, metadata } = await this.verifyRemote(async () => {
-      if (
-        stored.uri !==
-        `at://${this.options.did}/industries.flow.note.vault/vault`
-      )
+      if (stored.uri !== vaultUri(this.options.did))
         throw new Error("Vault identity mismatch");
       return readVerifiedVaultRoot(this.key, this.options.did, stored.value);
     });
@@ -450,6 +362,59 @@ export class AuthVaultTransport implements VaultSnapshotTransport {
       throw new VaultAccessError("Your notepad changed. Unlock again.");
     }
     return { stored, manifest, metadata };
+  }
+  /** The entries `manifest` authenticates, downloading only the chunks no earlier read holds. */
+  private async snapshotAt(
+    manifest: ContainerManifest,
+    blobs: VaultRecord["blobs"],
+  ): Promise<HeldSnapshot> {
+    const { did } = this.options;
+    const base = baseName(manifest);
+    const journal = manifest.journal.hash;
+    const held = this.held?.base === base ? this.held : null;
+    if (held?.journal === journal) return held;
+    const download = (blob: VaultRecord["blobs"][number]) =>
+      this.request(() => this.rpc.download(blob.ref.$link));
+    let baseEntries = held?.baseEntries;
+    if (!baseEntries) {
+      const chunks: Uint8Array[] = [];
+      for (const blob of blobs.slice(0, manifest.chunkCount))
+        chunks.push(await download(blob));
+      baseEntries = await this.verifyRemote(async () => {
+        const plaintext = await decryptContainerChunks(
+          this.key,
+          { did },
+          manifest,
+          chunks,
+        );
+        try {
+          return manifest.byteLength === 0 ? [] : decodeSnapshot(plaintext);
+        } finally {
+          plaintext.fill(0);
+        }
+      });
+    }
+    const chunk = await download(blobs[manifest.chunkCount]);
+    const entries = await this.verifyRemote(async () => {
+      const plaintext = await decryptContainerJournal(
+        this.key,
+        { did },
+        manifest,
+        chunk,
+      );
+      try {
+        const changes = decodeJournal(plaintext);
+        if (
+          changes.entries.length + changes.removed.length !==
+          manifest.journal.entries
+        )
+          throw new Error("Vault journal count mismatch");
+        return applyJournal(baseEntries, changes);
+      } finally {
+        plaintext.fill(0);
+      }
+    });
+    return { base, baseEntries, journal, entries };
   }
   async readSnapshot() {
     const { stored, manifest, metadata } = await this.readRoot();
@@ -465,24 +430,9 @@ export class AuthVaultTransport implements VaultSnapshotTransport {
       this.stop();
       throw new VaultAccessError("Your notepad access changed. Unlock again.");
     }
-    const chunks: Uint8Array[] = [];
-    for (const blob of stored.value.blobs) {
-      const response = await this.request(() =>
-        this.rpc.download(blob.ref.$link),
-      );
-      const bytes = await this.verifyRemote(() => {
-        const bytes = z.instanceof(Uint8Array).parse(response);
-        if (bytes.length !== CHUNK_BYTES)
-          throw new Error("Vault chunk size mismatch");
-        return bytes;
-      });
-      chunks.push(bytes);
-    }
-    const snapshot = await this.verifyRemote(() =>
-      openVaultSnapshot(this.key, this.options.did, manifest, chunks),
-    );
+    const held = await this.snapshotAt(manifest, stored.value.blobs);
     this.active();
-    if (pinned && pinned.statement !== this.verified.pinned?.statement) {
+    if (pinned.statement !== this.verified.pinned?.statement) {
       await this.options.onPinned?.({
         pinned,
         record: stored.value,
@@ -499,79 +449,73 @@ export class AuthVaultTransport implements VaultSnapshotTransport {
         },
         metadata,
       },
-      pinned: pinned ?? this.verified.pinned,
-      base:
-        manifest.version === 3 && this.writesJournal
-          ? {
-              base: {
-                generation: manifest.generation,
-                byteLength: manifest.byteLength,
-                chunkCount: manifest.chunkCount,
-                chunkHashes: manifest.chunkHashes,
-              },
-              blobs: stored.value.blobs.slice(0, manifest.chunkCount),
-              stamps: entryStamps(snapshot.base),
-              compactAt: manifest.journal.compactAt,
-            }
-          : null,
-      blobs: stored.value.blobs.length,
+      pinned,
+      base: {
+        base: {
+          generation: manifest.generation,
+          byteLength: manifest.byteLength,
+          chunkCount: manifest.chunkCount,
+          chunkHashes: manifest.chunkHashes,
+        },
+        blobs: stored.value.blobs.slice(0, manifest.chunkCount),
+        stamps: entryStamps(held.baseEntries),
+        compactAt: manifest.journal.compactAt,
+      },
     };
+    this.held = held;
     await this.options.onCommitted?.({
       record: stored.value,
       cid: stored.cid,
     });
     this.active();
-    return { cid: stored.cid, entries: snapshot.entries, access: metadata };
+    return { cid: stored.cid, entries: held.entries, access: metadata };
   }
-  private async uploadChunk(chunk: Uint8Array) {
-    const response = await this.request(() => this.rpc.upload(chunk));
-    const uploaded = await this.verifyRemote(() =>
-      z.object({ blob: vaultBlobSchema }).parse(response),
-    );
-    return uploaded.blob;
+  /**
+   * Seals a chunk and uploads it. Some hosts guess a file's type from its
+   * first bytes and then refuse the record that names it as plain bytes, so a
+   * chunk whose ciphertext happens to look like another type is sealed again,
+   * under a fresh nonce, rather than sent again as it was.
+   */
+  private async uploadSealed<Sealed extends SealedChunk>(
+    seal: () => Promise<Sealed>,
+  ): Promise<{ sealed: Sealed; blob: VaultRecord["blobs"][number] }> {
+    for (let attempt = 1; ; attempt++) {
+      const sealed = await seal();
+      try {
+        const { blob } = await this.request(() =>
+          this.rpc.upload(new Uint8Array(sealed.bytes)),
+        );
+        return { sealed, blob };
+      } catch (error) {
+        const retyped =
+          error instanceof SyncFailure &&
+          error.cause instanceof NoteError &&
+          error.cause.code === "BLOB_RETYPED";
+        if (!retyped || attempt === SEAL_ATTEMPTS) throw error;
+      }
+    }
   }
   private async publishJournal(
     target: JournalBase,
-    baseChunks: Uint8Array[],
     journal: { plaintext: Uint8Array; entries: number },
-    metadata: JsonValue,
+    metadata: AccessMetadata,
   ) {
-    const sealed = await encryptContainerJournal(
-      this.key,
-      this.options,
-      target.base,
-      { ...journal, compactAt: target.compactAt },
-      metadata,
-    );
-    const blobs = [...target.blobs];
-    for (const chunk of [...baseChunks, sealed.chunk])
-      blobs.push(await this.uploadChunk(chunk));
-    return {
-      root: sealed.root,
-      blobs,
-      base: { ...target, blobs: blobs.slice(0, target.base.chunkCount) },
-    };
-  }
-  private async publishContainer(
-    entries: SnapshotEntry[],
-    metadata: JsonValue,
-  ) {
-    const plaintext = encodeWritableSnapshot(entries);
-    let container: Awaited<ReturnType<typeof encryptContainer>>;
-    try {
-      container = await encryptContainer(
+    const { sealed, blob } = await this.uploadSealed(async () => {
+      const { root, chunk, manifest } = await encryptContainerJournal(
         this.key,
         this.options,
-        plaintext,
+        target.base,
+        { ...journal, compactAt: target.compactAt },
         metadata,
       );
-    } finally {
-      plaintext.fill(0);
-    }
-    const blobs = [];
-    for (const chunk of container.chunks)
-      blobs.push(await this.uploadChunk(chunk));
-    return { root: container.root, blobs, base: null };
+      return { bytes: chunk, hash: manifest.journal.hash, root };
+    });
+    return {
+      root: sealed.root,
+      blobs: [...target.blobs, blob],
+      base: target,
+      journal: sealed.hash,
+    };
   }
   /**
    * Uploads only a journal chunk over the base last verified at
@@ -581,13 +525,13 @@ export class AuthVaultTransport implements VaultSnapshotTransport {
   private async publishSnapshot(
     entries: SnapshotEntry[],
     expectedCid: string | null,
-    metadata: JsonValue,
+    metadata: AccessMetadata,
   ): Promise<{
-    root: VaultRecordV2["root"];
-    blobs: VaultRecordV2["blobs"];
-    base: JournalBase | null;
+    root: VaultRecord["root"];
+    blobs: VaultRecord["blobs"];
+    base: JournalBase;
+    held: HeldSnapshot | null;
   }> {
-    if (!this.writesJournal) return this.publishContainer(entries, metadata);
     const previous =
       this.verified.cid === expectedCid ? this.verified.base : null;
     if (previous?.base.chunkCount) {
@@ -600,51 +544,64 @@ export class AuthVaultTransport implements VaultSnapshotTransport {
             plaintext.length,
             journalFootprint(previous.stamps, changes),
           )
-        )
-          return await this.publishJournal(
+        ) {
+          const written = await this.publishJournal(
             previous,
-            [],
             {
               plaintext,
               entries: changes.entries.length + changes.removed.length,
             },
             metadata,
           );
+          const base = baseName(previous.base);
+          return {
+            ...written,
+            held:
+              this.held?.base === base
+                ? { ...this.held, journal: written.journal, entries }
+                : null,
+          };
+        }
       } finally {
         plaintext.fill(0);
       }
     }
     const whole = encodeWritableSnapshot(entries);
     try {
-      const live = this.verified.cid === expectedCid ? this.verified.blobs : 0;
-      const { quotaBytes } = this.options;
-      // A write that can't fit beside the record it replaces would only leave its uploads charged for a day, holding the space a delete needs.
-      if (
-        quotaBytes &&
-        (live + compactionBlobs(whole.length)) * CHUNK_BYTES > quotaBytes
-      )
-        throw new SyncFailure("too-large", TOO_LARGE);
-      if (keepsContainer(whole.length))
-        return await this.publishContainer(entries, metadata);
       const inline = whole.length <= JOURNAL_PLAINTEXT_BYTES;
-      const fresh = await encryptContainerBase(
+      const blobs: VaultRecord["blobs"] = [];
+      const base = await encryptContainerBase(
         this.key,
         this.options,
         inline ? new Uint8Array() : whole,
+        async (seal) => {
+          const { sealed, blob } = await this.uploadSealed(seal);
+          blobs.push(blob);
+          return sealed;
+        },
       );
-      return await this.publishJournal(
+      const baseEntries = inline ? [] : entries;
+      const written = await this.publishJournal(
         {
-          base: fresh.base,
-          blobs: [],
-          stamps: entryStamps(inline ? [] : entries),
+          base,
+          blobs,
+          stamps: entryStamps(baseEntries),
           compactAt: compactionPoint(),
         },
-        fresh.chunks,
         inline
           ? { plaintext: whole, entries: entries.length }
           : { plaintext: encodeSnapshot([]), entries: 0 },
         metadata,
       );
+      return {
+        ...written,
+        held: {
+          base: baseName(base),
+          baseEntries,
+          journal: written.journal,
+          entries,
+        },
+      };
     } finally {
       whole.fill(0);
     }
@@ -664,7 +621,7 @@ export class AuthVaultTransport implements VaultSnapshotTransport {
     );
     return this.putRecord(
       {
-        $type: "industries.flow.note.vault",
+        $type: VAULT_COLLECTION,
         version: 2,
         ...header,
         root: published.root,
@@ -672,6 +629,7 @@ export class AuthVaultTransport implements VaultSnapshotTransport {
       },
       expectedCid,
       published.base,
+      published.held,
     );
   }
   /**
@@ -702,40 +660,29 @@ export class AuthVaultTransport implements VaultSnapshotTransport {
       },
       expectedCid,
       null,
+      this.held,
     );
   }
   private async putRecord(
-    next: VaultRecordV2,
+    next: VaultRecord,
     expectedCid: string | null,
     base: JournalBase | null,
+    held: HeldSnapshot | null,
   ): Promise<{ cid: string }> {
     const record = vaultRecordSchema.parse(next);
     this.active();
-    const response = await this.request(() =>
-      this.rpc.records({
-        method: "put",
-        collection: "industries.flow.note.vault",
-        rkey: "vault",
-        record,
-        swapRecord: expectedCid,
-      }),
-    );
-    const result = await this.verifyRemote(() => {
-      const result = z.object({ cid: opaque, uri: opaque }).parse(response);
-      if (
-        result.uri !==
-        `at://${this.options.did}/industries.flow.note.vault/vault`
-      )
+    const result = await this.request(() => this.rpc.put(record, expectedCid));
+    await this.verifyRemote(() => {
+      if (result.uri !== vaultUri(this.options.did))
         throw new Error("Vault write identity mismatch");
-      return result;
     });
     this.active();
     this.verified = {
       ...this.verified,
       cid: result.cid,
       base,
-      blobs: record.blobs.length,
     };
+    this.held = held;
     await this.options.onCommitted?.({ record, cid: result.cid });
     this.active();
     return { cid: result.cid };

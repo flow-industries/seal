@@ -7,16 +7,16 @@ import {
   accessHeaderCommitment,
   createAccessHeader,
   createAccessRecipient,
-} from "../crypto/access-v2.ts";
-import { passkeyAdmin, type VaultAccess } from "../crypto/access-v3.ts";
+} from "../crypto/slots.ts";
+import { passkeyAdmin, type VaultAccess } from "../crypto/access.ts";
 import { decryptContainerRoot } from "../crypto/container.ts";
 import { createVaultKey } from "../crypto/index.ts";
 import { VaultSyncEngine } from "../sync/vault-engine.ts";
 import { captureSnapshot } from "../sync/vault-snapshot.ts";
 import {
-  AuthVaultTransport,
+  VaultTransport,
   readVerifiedVaultRoot,
-  type VaultRecordV2,
+  type VaultRecord,
   type VaultTransportRpc,
 } from "../sync/vault-transport.ts";
 import { createSession, type VaultSession } from "../vault/session.ts";
@@ -28,7 +28,7 @@ Dexie.dependencies.IDBKeyRange = IDBKeyRange;
 
 function memoryPds(owner: string) {
   const uri = `at://${owner}/industries.flow.note.vault/vault`;
-  let stored: { cid: string; value: VaultRecordV2 } | null = null;
+  let stored: { cid: string; value: VaultRecord } | null = null;
   let commits = 0;
   let conflicts = 0;
   let uploads = 0;
@@ -140,7 +140,7 @@ async function world(owner: string) {
     options,
     /** Writes the empty vault an unlock's setup would. */
     async create(writeJournal?: boolean) {
-      const setup = new AuthVaultTransport(pds.rpc, {
+      const setup = new VaultTransport(pds.rpc, {
         ...options,
         writeJournal,
       });
@@ -161,7 +161,7 @@ async function world(owner: string) {
     engine(session: VaultSession, writeJournal?: boolean) {
       const engine = new VaultSyncEngine(
         session,
-        new AuthVaultTransport(pds.rpc, { ...options, writeJournal }),
+        new VaultTransport(pds.rpc, { ...options, writeJournal }),
       );
       engines.push(engine);
       return engine;
@@ -476,7 +476,7 @@ describe.each([
       ]);
       const { entries } = await captureSnapshot(source.database);
       source.lock();
-      const seeded = new AuthVaultTransport(pds.rpc, {
+      const seeded = new VaultTransport(pds.rpc, {
         key,
         did: owner,
         ...seedOptions,
@@ -528,7 +528,7 @@ describe.each([
         expect("version" in metadata).toBe(written.signed || signAccess);
 
         const reader = (writeJournal?: boolean) =>
-          new AuthVaultTransport(pds.rpc, {
+          new VaultTransport(pds.rpc, {
             key,
             did: owner,
             vault,

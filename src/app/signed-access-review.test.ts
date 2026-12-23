@@ -10,18 +10,18 @@ import {
   accessHeaderCommitment,
   createAccessRecipient,
   deriveSeed,
-} from "../crypto/access-v2.ts";
+} from "../crypto/slots.ts";
 import {
   type AccessMetadata,
   type AccessSigner,
   createSeedRecipient,
   passkeyAdmin,
   type VaultRecipient,
-} from "../crypto/access-v3.ts";
+} from "../crypto/access.ts";
 import { createRecoveryFile } from "../crypto/index.ts";
 import {
   readVerifiedVaultRoot,
-  type VaultRecordV2,
+  type VaultRecord,
 } from "../sync/vault-transport.ts";
 import { localRuntime } from "./local-runtime.ts";
 import { RecoveryConfirmationError } from "./runtime.ts";
@@ -77,7 +77,7 @@ async function selfMadeAdmin(fill: number): Promise<AccessSigner> {
 /** Signs any statement over an existing header, as a device token could pair it with frozen slots. */
 async function statementOverHeader(
   context: { did: string; vault: string; epoch: number },
-  header: { accessSalt: string; access: VaultRecordV2["access"] },
+  header: { accessSalt: string; access: VaultRecord["access"] },
   recipients: VaultRecipient[],
   signer: AccessSigner,
   sequence: number,
@@ -140,7 +140,7 @@ async function world() {
     "change",
     2,
   );
-  let header: VaultRecordV2 = await encryptedHeader(key, enrolled, did);
+  let header: VaultRecord = await encryptedHeader(key, enrolled, did);
   let checkpoint: CheckpointPolicy | null = checkpointOf(enrolled);
   const published: VerifiedVault[] = [];
   const revocations: Parameters<NonNullable<UnlockPort["revokeDevices"]>>[0][] =
@@ -189,7 +189,7 @@ async function world() {
     /** The vault key now, which a recovery that re-keys replaces. */
     currentKey: () => current,
     header: () => header,
-    setHeader: (value: VaultRecordV2) => {
+    setHeader: (value: VaultRecord) => {
       header = value;
     },
     checkpoint: () => checkpoint,

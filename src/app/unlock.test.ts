@@ -12,17 +12,17 @@ import {
   accessHeaderCommitment,
   createAccessRecipient,
   unwrapAccessKey,
-  v2PrfInput,
-} from "../crypto/access-v2.ts";
+  prfInput,
+} from "../crypto/slots.ts";
 import {
   createSeedRecipient,
   passkeyAdmin,
   UNTRUSTED_ACCESS,
-} from "../crypto/access-v3.ts";
+} from "../crypto/access.ts";
 import { createRecoveryFile } from "../crypto/index.ts";
 import {
   readVerifiedVaultRoot,
-  type VaultRecordV2,
+  type VaultRecord,
   vaultRecordSchema,
 } from "../sync/vault-transport.ts";
 import { localRuntime } from "./local-runtime.ts";
@@ -56,13 +56,13 @@ const checkpointOf = (state: VerifiedVault): Checkpoint => ({
   pinned: state.pinned ?? undefined,
   trust: state.trust,
 });
-async function metadataOf(key: Uint8Array, header: VaultRecordV2) {
+async function metadataOf(key: Uint8Array, header: VaultRecord) {
   return (await readVerifiedVaultRoot(key, did, header)).metadata;
 }
 async function fixture() {
   const key = new Uint8Array(32).fill(9);
   const { admin, state } = await passkeyVault(key, did, prf(), "connected");
-  let header: VaultRecordV2 | null = await record(key, state);
+  let header: VaultRecord | null = await record(key, state);
   let checkpoint: CheckpointPolicy | null = checkpointOf(state);
   let evaluations = 0;
   let writes = 0;
@@ -80,7 +80,7 @@ async function fixture() {
       header = await record(publishedKey, publishedState);
     },
     evaluatePrf: async (input) => {
-      expect(input).toEqual(await v2PrfInput());
+      expect(input).toEqual(await prfInput());
       evaluations++;
       return prf();
     },
@@ -95,7 +95,7 @@ async function fixture() {
       if (!header) throw new Error("Missing test header");
       return header;
     },
-    setHeader: (value: VaultRecordV2 | null) => {
+    setHeader: (value: VaultRecord | null) => {
       header = value;
     },
     checkpoint: () => checkpoint,

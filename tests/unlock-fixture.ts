@@ -3,7 +3,7 @@ import {
   type AccessRecipient,
   accessHeaderCommitment,
   createAccessHeader,
-} from "../src/crypto/access-v2.ts";
+} from "../src/crypto/slots.ts";
 import {
   type AccessContext,
   type AccessSigner,
@@ -12,10 +12,10 @@ import {
   passkeyAdmin,
   type StatementKind,
   type VaultRecipient,
-} from "../src/crypto/access-v3.ts";
+} from "../src/crypto/access.ts";
 import { CHUNK_BYTES, encryptContainer } from "../src/crypto/container.ts";
 import type {
-  VaultRecordV2,
+  VaultRecord,
   VaultTransportRpc,
 } from "../src/sync/vault-transport.ts";
 
@@ -24,7 +24,7 @@ export async function encryptedHeader(
   key: Uint8Array,
   state: Pick<VerifiedVault, "vault" | "epoch" | "access">,
   did: string,
-): Promise<VaultRecordV2> {
+): Promise<VaultRecord> {
   const container = await encryptContainer(
     key,
     { did, vault: state.vault, epoch: state.epoch },
@@ -52,7 +52,7 @@ export async function legacyHeader(
   key: Uint8Array,
   state: { vault: string; epoch: number; recipients: AccessRecipient[] },
   did: string,
-): Promise<VaultRecordV2> {
+): Promise<VaultRecord> {
   const header = await createAccessHeader(
     key,
     state.recipients.map((recipient) => recipient.publicKey),
@@ -123,7 +123,7 @@ export async function passkeyVault(
 /** A PDS's one vault record and its blobs, in memory. */
 export function memoryPds(owner: string) {
   const uri = `at://${owner}/industries.flow.note.vault/vault`;
-  let stored: { cid: string; value: VaultRecordV2 } | null = null;
+  let stored: { cid: string; value: VaultRecord } | null = null;
   let commits = 0;
   const blobs = new Map<string, Uint8Array>();
   const rpc: VaultTransportRpc = {

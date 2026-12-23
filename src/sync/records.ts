@@ -20,10 +20,12 @@ export interface RemoteRecord {
   record: EncryptedRecord;
 }
 /**
- * Why a sync stopped. `connection`: no complete answer came back, or Flow ID
+ * Why a sync stopped. `connection`: no complete answer came back, or NOTE
  * stopped receiving the request, so a write may or may not have landed.
  * `busy`: too many uploads in flight for this account or device, which clears
- * in seconds.
+ * in seconds. `reconnect`: NOTE may no longer save for this account until the
+ * person signs in again. `host-size`: the account's host refuses files as
+ * large as a notepad's; `quota`: the account there is full.
  */
 export class SyncFailure extends Error {
   readonly reason:
@@ -31,19 +33,23 @@ export class SyncFailure extends Error {
     | "quota"
     | "rate-limited"
     | "too-large"
-    | "consent"
+    | "reconnect"
+    | "host-size"
     | "connection"
     | "busy"
     | "offline";
-  /** Seconds Flow ID asked the caller to wait, from a 429's `Retry-After`, when it said. */
+  /** Seconds the server asked to wait, when it said. */
   readonly retryAfter?: number;
+  /** The host's own words for a refusal, as plain text. */
+  readonly detail?: string;
   constructor(
     reason: SyncFailure["reason"],
     message: string,
-    retryAfter?: number,
+    extra: { retryAfter?: number; detail?: string; cause?: Error } = {},
   ) {
-    super(message);
+    super(message, extra.cause && { cause: extra.cause });
     this.reason = reason;
-    this.retryAfter = retryAfter;
+    if (extra.retryAfter !== undefined) this.retryAfter = extra.retryAfter;
+    if (extra.detail) this.detail = extra.detail;
   }
 }
