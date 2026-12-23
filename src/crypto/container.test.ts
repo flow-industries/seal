@@ -1,21 +1,19 @@
-import { describe, expect, spyOn, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import sodium from "libsodium-wrappers-sumo";
+import { sealedBase, sealedContainer } from "../../tests/container-fixture.ts";
 import {
   baseChunkCount,
   CHUNK_BYTES,
   CHUNK_PLAINTEXT_BYTES,
   containerBlobCount,
-  containerChunkCount,
   decryptContainerChunks,
   decryptContainerJournal,
   decryptContainerRoot,
-  encryptContainer,
   encryptContainerBase,
   encryptContainerJournal,
   JOURNAL_PLAINTEXT_BYTES,
   MAX_BASE_BYTES,
   MAX_CHUNKS,
-  MAX_CONTAINER_BYTES,
   ROOT_BYTES,
 } from "./container.ts";
 
@@ -25,10 +23,11 @@ const bytes = (value: string) => new TextEncoder().encode(value);
 const unbase64 = (value: string) =>
   sodium.from_base64(value, sodium.base64_variants.URLSAFE_NO_PADDING);
 
-describe("v2 padded container", () => {
+describe("padded container", () => {
   test("empty, single-note and 100-note snapshots have identical public lengths", async () => {
+    const metadata = { recipients: [], accessCommitment: "test" };
     const snapshots = [
-      new Uint8Array(),
+      bytes("[]"),
       bytes(JSON.stringify([{ body: "one" }])),
       bytes(
         JSON.stringify(
@@ -41,102 +40,102 @@ describe("v2 padded container", () => {
       ),
     ];
     for (const input of snapshots) {
-      const result = await encryptContainer(key, context, input, {
-        recipients: [],
-        accessCommitment: "test",
-      });
-      expect(result.chunks).toHaveLength(1);
-      expect(result.chunks[0].length).toBe(CHUNK_BYTES);
+      const result = await sealedContainer(key, context, input, metadata);
+      expect(result.chunk.length).toBe(CHUNK_BYTES);
       expect(
         unbase64(result.root.nonce).length +
           unbase64(result.root.ciphertext).length,
       ).toBe(ROOT_BYTES);
       const manifest = await decryptContainerRoot(key, context, result.root);
-      expect(manifest.metadata).toEqual({
-        recipients: [],
-        accessCommitment: "test",
-      });
+      expect(manifest.metadata).toEqual(metadata);
       expect(
-        await decryptContainerChunks(key, context, manifest, result.chunks),
+        await decryptContainerJournal(key, context, manifest, result.chunk),
       ).toEqual(input);
     }
   });
-  test("bucket boundaries and maximum are exact", () => {
-    expect(containerChunkCount(0)).toBe(1);
-    expect(containerChunkCount(CHUNK_PLAINTEXT_BYTES)).toBe(1);
-    expect(containerChunkCount(CHUNK_PLAINTEXT_BYTES + 1)).toBe(2);
-    expect(containerChunkCount(2 * CHUNK_PLAINTEXT_BYTES + 1)).toBe(4);
-    expect(containerChunkCount(MAX_CONTAINER_BYTES)).toBe(MAX_CHUNKS);
-    for (const length of [-1, 0.5, NaN, Infinity, MAX_CONTAINER_BYTES + 1])
-      expect(() => containerChunkCount(length)).toThrow();
-  });
   test("all chunks including padding change for every publication", async () => {
     const input = new Uint8Array(2 * CHUNK_PLAINTEXT_BYTES + 1).fill(5);
-    const first = await encryptContainer(key, context, input);
-    const second = await encryptContainer(key, context, input);
-    expect(first.chunks).toHaveLength(4);
+    const first = await sealedBase(key, context, input);
+    const second = await sealedBase(key, context, input);
+    expect(first.chunks).toHaveLength(3);
     expect(
-      new Set([...first.manifest.chunkHashes, ...second.manifest.chunkHashes])
-        .size,
-    ).toBe(8);
-    expect(first.root).not.toEqual(second.root);
+      new Set([...first.base.chunkHashes, ...second.base.chunkHashes]).size,
+    ).toBe(6);
+    expect(first.base.generation).not.toBe(second.base.generation);
+  });
+  test("a chunk its host can't take is sealed again under a fresh nonce, and only what was stored is in the base", async () => {
+    const input = new Uint8Array(CHUNK_PLAINTEXT_BYTES + 1).fill(6);
+    const refused: Uint8Array[] = [];
+    const stored: Uint8Array[] = [];
+    const base = await encryptContainerBase(
+      key,
+      context,
+      input,
+      async (seal) => {
+        if (stored.length === 1) refused.push((await seal()).bytes);
+        const sealed = await seal();
+        stored.push(sealed.bytes);
+        return sealed;
+      },
+    );
+    expect(refused).toHaveLength(1);
+    expect(refused[0].slice(0, 12)).not.toEqual(stored[1].slice(0, 12));
+    expect(refused[0].slice(12)).not.toEqual(stored[1].slice(12));
+    const { manifest } = await encryptContainerJournal(
+      key,
+      context,
+      base,
+      { plaintext: new Uint8Array(), entries: 0, compactAt: 0 },
+      null,
+    );
     expect(
-      await decryptContainerChunks(key, context, first.manifest, first.chunks),
+      await decryptContainerChunks(key, context, manifest, stored),
     ).toEqual(input);
+    await expect(
+      decryptContainerChunks(key, context, manifest, [
+        stored[0],
+        refused[0],
+        stored[2],
+      ]),
+    ).rejects.toThrow("Container chunk digest mismatch");
   });
   test("rejects reordered, dropped, duplicate, corrupted and cross-generation chunks", async () => {
     const input = new Uint8Array(CHUNK_PLAINTEXT_BYTES + 1);
-    const first = await encryptContainer(key, context, input);
-    const second = await encryptContainer(key, context, input);
-    const corrupted = first.chunks[0].slice();
+    const { base, chunks } = await sealedBase(key, context, input);
+    const second = await sealedBase(key, context, input);
+    const { manifest } = await encryptContainerJournal(
+      key,
+      context,
+      base,
+      { plaintext: new Uint8Array(), entries: 0, compactAt: 0 },
+      null,
+    );
+    const [a, b, c] = chunks;
+    const corrupted = a.slice();
     corrupted[100] ^= 1;
-    for (const chunks of [
-      [first.chunks[1], first.chunks[0]],
-      [first.chunks[0]],
-      [first.chunks[0], first.chunks[0]],
-      [corrupted, first.chunks[1]],
-      [second.chunks[0], first.chunks[1]],
-      [first.chunks[0].slice(1), first.chunks[1]],
-    ]) {
+    for (const given of [
+      [b, a, c],
+      [a, b],
+      [a, a, c],
+      [corrupted, b, c],
+      [second.chunks[0], b, c],
+      [a.slice(1), b, c],
+    ])
       await expect(
-        decryptContainerChunks(key, context, first.manifest, chunks),
+        decryptContainerChunks(key, context, manifest, given),
       ).rejects.toThrow();
-    }
-    await expect(
-      decryptContainerChunks(
-        key,
-        context,
-        { ...first.manifest, generation: second.manifest.generation },
-        first.chunks,
-      ),
-    ).rejects.toThrow();
-    await expect(
-      decryptContainerChunks(
-        key,
-        context,
-        { ...first.manifest, vault: "other" },
-        first.chunks,
-      ),
-    ).rejects.toThrow();
-    await expect(
-      decryptContainerChunks(
-        key,
-        context,
-        { ...first.manifest, epoch: 4 },
-        first.chunks,
-      ),
-    ).rejects.toThrow();
-    await expect(
-      decryptContainerChunks(
-        key,
-        { did: "did:plc:other" },
-        first.manifest,
-        first.chunks,
-      ),
-    ).rejects.toThrow();
+    for (const [forged, did] of [
+      [{ ...manifest, generation: second.base.generation }, context.did],
+      [{ ...manifest, vault: "other" }, context.did],
+      [{ ...manifest, epoch: 4 }, context.did],
+      [manifest, "did:plc:other"],
+    ] as const)
+      await expect(
+        decryptContainerChunks(key, { did }, forged, chunks),
+      ).rejects.toThrow();
   });
   test("rejects truncated, extended, corrupted roots, wrong keys and DID substitution", async () => {
-    const { root } = await encryptContainer(key, context, bytes("private"));
+    const { root } = await sealedContainer(key, context, bytes("private"));
     for (const ciphertext of [
       root.ciphertext.slice(1),
       `${root.ciphertext}A`,
@@ -182,7 +181,7 @@ describe("journaled container", () => {
   });
   test("a multi-chunk base and its journal round trip under one root", async () => {
     const input = new Uint8Array(CHUNK_PLAINTEXT_BYTES + 1).fill(4);
-    const { base, chunks } = await encryptContainerBase(key, context, input);
+    const { base, chunks } = await sealedBase(key, context, input);
     expect(chunks).toHaveLength(3);
     expect(chunks.every((chunk) => chunk.length === CHUNK_BYTES)).toBe(true);
     const sealed = await encryptContainerJournal(
@@ -210,7 +209,7 @@ describe("journaled container", () => {
     ).toEqual(bytes("journal payload"));
   });
   test("an empty base leaves the journal as the only chunk", async () => {
-    const { base, chunks } = await encryptContainerBase(
+    const { base, chunks } = await sealedBase(
       key,
       context,
       new Uint8Array(),
@@ -234,7 +233,7 @@ describe("journaled container", () => {
     ).toEqual(bytes("everything"));
   });
   test("a journal fills its chunk exactly and no further", async () => {
-    const { base } = await encryptContainerBase(key, context, bytes("base"));
+    const { base } = await sealedBase(key, context, bytes("base"));
     const full = new Uint8Array(JOURNAL_PLAINTEXT_BYTES).fill(9);
     const sealed = await encryptContainerJournal(
       key,
@@ -266,8 +265,8 @@ describe("journaled container", () => {
     ).rejects.toThrow("Container journal exceeds limit");
   });
   test("a journal is bound to its base and pinned by the root", async () => {
-    const first = await encryptContainerBase(key, context, bytes("first"));
-    const second = await encryptContainerBase(key, context, bytes("second"));
+    const first = await sealedBase(key, context, bytes("first"));
+    const second = await sealedBase(key, context, bytes("second"));
     const sealed = await encryptContainerJournal(
       key,
       context,
@@ -310,13 +309,9 @@ describe("journaled container", () => {
         sealed.chunk,
       ),
     ).rejects.toThrow();
-    const v2 = await encryptContainer(key, context, bytes("v2"));
-    await expect(
-      decryptContainerJournal(key, context, v2.manifest, v2.chunks[0]),
-    ).rejects.toThrow("Invalid container journal");
   });
   test("journaled manifests reject inconsistent shapes", async () => {
-    const { base, chunks } = await encryptContainerBase(
+    const { base, chunks } = await sealedBase(
       key,
       context,
       bytes("base"),
@@ -358,68 +353,24 @@ describe("journaled container", () => {
   });
 });
 
-test("v2 deterministic wire golden vector", async () => {
-  await sodium.ready;
-  let counter = 0;
-  const randomness = spyOn(crypto, "getRandomValues").mockImplementation(
-    <T extends ArrayBufferView>(array: T): T => {
-      const bytes = new Uint8Array(
-        array.buffer,
-        array.byteOffset,
-        array.byteLength,
-      );
-      for (let index = 0; index < bytes.length; index++)
-        bytes[index] = counter++ % 251;
-      return array;
-    },
-  );
-  try {
-    const snapshot = await encryptContainer(
-      key,
-      context,
-      bytes("golden container"),
-      { recipients: [], accessCommitment: "test" },
-    );
-    const digest = async (value: Uint8Array) =>
-      Buffer.from(
-        await crypto.subtle.digest("SHA-256", new Uint8Array(value)),
-      ).toString("hex");
-    expect(await digest(bytes(JSON.stringify(snapshot.root)))).toBe(
-      "e541ca079542f72796c863e8376ab41e5cd89e2a4df39f1f852cd7007827a961",
-    );
-    expect(await digest(snapshot.chunks[0])).toBe(
-      "38223768938e04e0860f872cab3136605c7d433daf5b3297f69d35441a5153c8",
-    );
-    expect(
-      await decryptContainerChunks(
-        key,
-        context,
-        await decryptContainerRoot(key, context, snapshot.root),
-        snapshot.chunks,
-      ),
-    ).toEqual(bytes("golden container"));
-  } finally {
-    randomness.mockRestore();
-  }
-});
-
 test("maximum-capacity vault round trips through the 512 MiB bucket", async () => {
-  const plaintext = new Uint8Array(MAX_CONTAINER_BYTES);
-  for (let index = 0; index < MAX_CHUNKS; index++)
+  const plaintext = new Uint8Array(MAX_BASE_BYTES);
+  for (let index = 0; index < MAX_CHUNKS - 1; index++)
     plaintext[index * CHUNK_PLAINTEXT_BYTES] = index;
   plaintext[plaintext.length - 1] = 255;
-  const snapshot = await encryptContainer(key, context, plaintext);
-  expect(snapshot.chunks).toHaveLength(MAX_CHUNKS);
-  expect(snapshot.chunks.every((chunk) => chunk.length === CHUNK_BYTES)).toBe(
-    true,
-  );
-  const decoded = await decryptContainerChunks(
+  const { base, chunks } = await sealedBase(key, context, plaintext);
+  expect(chunks).toHaveLength(MAX_CHUNKS - 1);
+  expect(chunks.every((chunk) => chunk.length === CHUNK_BYTES)).toBe(true);
+  const { manifest } = await encryptContainerJournal(
     key,
     context,
-    await decryptContainerRoot(key, context, snapshot.root),
-    snapshot.chunks,
+    base,
+    { plaintext: new Uint8Array(), entries: 0, compactAt: 0 },
+    null,
   );
-  expect(decoded.length).toBe(MAX_CONTAINER_BYTES);
+  expect(containerBlobCount(manifest)).toBe(MAX_CHUNKS);
+  const decoded = await decryptContainerChunks(key, context, manifest, chunks);
+  expect(decoded.length).toBe(MAX_BASE_BYTES);
   expect(
     Buffer.compare(Buffer.from(decoded.buffer), Buffer.from(plaintext.buffer)),
   ).toBe(0);
@@ -428,7 +379,7 @@ test("maximum-capacity vault round trips through the 512 MiB bucket", async () =
 }, 60_000);
 
 test("authenticated roots still reject invalid internal length prefixes", async () => {
-  const { root } = await encryptContainer(key, context, bytes("bounded"));
+  const { root } = await sealedContainer(key, context, bytes("bounded"));
   const material = await crypto.subtle.importKey("raw", key, "HKDF", false, [
     "deriveKey",
   ]);

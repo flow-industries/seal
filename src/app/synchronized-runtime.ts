@@ -83,7 +83,11 @@ export function synchronizedRuntime(
   Required<
     Pick<
       NoteRuntime,
-      "subscribe" | "subscribeTrustLoss" | "sync" | "unreadable" | "refusalDetail"
+      | "subscribe"
+      | "subscribeTrustLoss"
+      | "sync"
+      | "unreadable"
+      | "refusalDetail"
     >
   > & {
     /** Resolves once no sync is running; after `lock()`, none starts again. */

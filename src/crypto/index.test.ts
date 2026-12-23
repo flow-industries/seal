@@ -1,11 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import {
   type CryptoContext,
-  createRecoveryFile,
+  createRecoverySeed,
   createVaultKey,
   decrypt,
   encrypt,
-  recoverVaultKey,
+  recoverySeed,
 } from "./index.ts";
 
 const context: CryptoContext = {
@@ -73,33 +73,21 @@ describe("authenticated vault encryption", () => {
     await expect(
       encrypt(source, key, { ...context, assets: ["a", "a"] }),
     ).rejects.toThrow();
-    const recovery = await createRecoveryFile(key, context);
-    await expect(
-      recoverVaultKey(
-        { ...recovery, wrapped: { ...recovery.wrapped, salt: "AA" } },
-        context,
-      ),
-    ).rejects.toThrow();
   });
 
-  test("recovery is self contained, wrapped and independent from PRF", async () => {
-    const key = await createVaultKey();
-    const recovery = await createRecoveryFile(key, context);
-    const serialized = JSON.parse(JSON.stringify(recovery));
-    expect(await recoverVaultKey(serialized, context)).toEqual(key);
-    expect(recovery.bearer).not.toBe(Buffer.from(key).toString("base64url"));
-    await expect(
-      recoverVaultKey(serialized, { ...context, vault: "other" }),
-    ).rejects.toThrow();
-    await expect(
-      recoverVaultKey(
-        {
-          ...serialized,
-          bearer: Buffer.from(await createVaultKey()).toString("base64url"),
-        },
-        context,
-      ),
-    ).rejects.toThrow();
+  test("a recovery file carries its own fresh seed and names its vault, and a damaged one is refused", async () => {
+    const { seed, file } = await createRecoverySeed("did:plc:user", "vault-id");
+    expect(file).toMatchObject({
+      format: "flow-note-recovery",
+      version: 2,
+      did: "did:plc:user",
+      vault: "vault-id",
+    });
+    expect(await recoverySeed(JSON.parse(JSON.stringify(file)))).toEqual(seed);
+    const other = await createRecoverySeed("did:plc:user", "vault-id");
+    expect(other.file.seed).not.toBe(file.seed);
+    for (const damaged of ["", "AA", file.seed.slice(1)])
+      await expect(recoverySeed({ ...file, seed: damaged })).rejects.toThrow();
   });
 });
 

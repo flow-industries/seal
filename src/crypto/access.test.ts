@@ -6,14 +6,13 @@ import {
   type AccessMetadata,
   type AccessSigner,
   acceptAccess,
+  accessMetadataSchema,
   accessSaltFor,
   createAccess,
   createSeedRecipient,
   openWithSeed,
   passkeyAdmin,
-  passkeyBinding,
   pinnedRecipients,
-  recipientsOf,
   type StatementKind,
   type VaultRecipient,
 } from "./access.ts";
@@ -22,7 +21,6 @@ import {
   createAccessHeader,
   createAccessRecipient,
   deriveSeed,
-  passkeySeed,
 } from "./slots.ts";
 
 const did = "did:plc:signedaccess";
@@ -48,7 +46,7 @@ const tuples = (recipients: readonly VaultRecipient[]) =>
       recipient.kind,
       recipient.role,
       recipient.boxPublicKey,
-      recipient.signPublicKey ?? null,
+      recipient.signPublicKey,
       recipient.label ?? null,
     ]);
 interface Forged {
@@ -188,7 +186,7 @@ test("a passkey signs the canonical statement, and the header salt commits to it
           tuples(metadata.recipients),
         ]),
       ),
-      decode(owner.recipient.signPublicKey ?? ""),
+      decode(owner.recipient.signPublicKey),
     ),
   ).toBe(true);
   const pinned = await acceptAccess(metadata, context, null);
@@ -226,15 +224,15 @@ test("a passkey signs the canonical statement, and the header salt commits to it
   ).not.toBe(created.header.accessSalt);
 });
 
-test("passkey keys come from the PRF and keep the v2 recipient identity", async () => {
+test("passkey keys come from the PRF and are bound to its credential and account", async () => {
   const prf = new Uint8Array(32).fill(7);
   const owner = await passkeyAdmin(prf, "owner", did);
-  const legacy = await createAccessRecipient(prf, "owner", did);
+  const box = await createAccessRecipient(prf, "owner", did);
   expect(owner.recipient).toMatchObject({
-    id: legacy.credentialHash,
+    id: box.credentialHash,
     kind: "passkey",
     role: "admin",
-    boxPublicKey: legacy.publicKey,
+    boxPublicKey: box.publicKey,
   });
   expect(owner.privateKey).toHaveLength(64);
   expect((await passkeyAdmin(prf, "owner", did)).recipient).toEqual(
@@ -267,14 +265,9 @@ test("a pinned device accepts only a later change signed by a pinned admin", asy
   const latest = await acceptAccess(dropped.metadata, context, next);
   const rejected: [string, AccessMetadata, typeof pinned][] = [
     [
-      "migrate",
-      (await access(owner, [owner.recipient, device.recipient], "migrate", 2))
+      "create",
+      (await access(owner, [owner.recipient, device.recipient], "create", 2))
         .metadata,
-      pinned,
-    ],
-    [
-      "recover",
-      (await access(owner, [owner.recipient], "recover", 2)).metadata,
       pinned,
     ],
     [
@@ -332,83 +325,66 @@ test("a pinned device accepts only a later change signed by a pinned admin", asy
       privateKey: device.privateKey,
     })
   ).metadata;
-  expect(await acceptAccess(promoted, context, null)).not.toBeNull();
+  expect(await acceptAccess(promoted, context, null)).toBeDefined();
   await expect(acceptAccess(promoted, context, pinned)).rejects.toThrow(
     "not signed by a trusted key",
   );
 });
 
-test("unsigned v2 roots, re-keys and late creates need a statement the device can trust", async () => {
+test("access no admin signed is no access: unsigned metadata and retired statement kinds don't parse", async () => {
   const owner = await admin(7, "owner");
-  const legacy = await createAccessRecipient(
-    new Uint8Array(32).fill(7),
-    "owner",
-    did,
-  );
-  const header = await createAccessHeader(key, [legacy.publicKey], did);
-  const unsigned = {
-    recipients: [legacy],
-    accessCommitment: await accessHeaderCommitment(header),
-  };
-  expect(await acceptAccess(unsigned, context, null)).toBeNull();
-  expect(recipientsOf(unsigned)).toEqual([
+  const { metadata } = await access(owner, [owner.recipient]);
+  expect(accessMetadataSchema.safeParse(metadata).success).toBe(true);
+  const { signPublicKey: _, ...unsigned } = owner.recipient;
+  const { id, boxPublicKey } = owner.recipient;
+  const { statement } = metadata;
+  for (const refused of [
     {
-      id: legacy.credentialHash,
-      kind: "passkey",
-      role: "admin",
-      boxPublicKey: legacy.publicKey,
+      recipients: [{ credentialHash: id, publicKey: boxPublicKey }],
+      accessCommitment: metadata.accessCommitment,
     },
-  ]);
+    { ...metadata, recipients: [unsigned] },
+    ...["migrate", "upgrade", "recover"].map((kind) => ({
+      ...metadata,
+      statement: { ...statement, kind },
+    })),
+    { ...metadata, statement: { ...statement, binding: { publicKey: id } } },
+  ])
+    expect(accessMetadataSchema.safeParse(refused).success).toBe(false);
+});
+
+test("a re-key needs a change the device can trust, and no vault is created past its first epoch", async () => {
+  const owner = await admin(7, "owner");
+  const second = await admin(8, "second");
   const pinned = await acceptAccess(
     (await access(owner, [owner.recipient])).metadata,
     context,
     null,
   );
-  await expect(acceptAccess(unsigned, context, pinned)).rejects.toThrow(
-    "not signed by a trusted key",
-  );
-  await expect(
-    acceptAccess(unsigned, context, null, { rekeyed: true }),
-  ).rejects.toThrow("not signed by a trusted key");
   const rekeyed = { ...context, epoch: 2 };
-  for (const kind of ["create", "migrate", "recover"] as const)
-    await expect(
-      acceptAccess(
-        (await access(owner, [owner.recipient], kind, 2, rekeyed)).metadata,
+  const signed = async (signer: AccessSigner, kind: StatementKind) =>
+    (
+      await access(
+        signer,
+        [owner.recipient, second.recipient],
+        kind,
+        2,
         rekeyed,
-        pinned,
-        { rekeyed: true },
-      ),
+      )
+    ).metadata;
+  for (const pin of [pinned, null])
+    await expect(
+      acceptAccess(await signed(owner, "create"), rekeyed, pin),
     ).rejects.toThrow("not signed by a trusted key");
   await expect(
-    acceptAccess(
-      (await access(owner, [owner.recipient], "create", 1, rekeyed)).metadata,
-      rekeyed,
-      null,
-    ),
-  ).rejects.toThrow("not signed by a trusted key");
-  const change = await access(owner, [owner.recipient], "change", 2, rekeyed);
-  expect(
-    await acceptAccess(change.metadata, rekeyed, pinned, { rekeyed: true }),
-  ).toMatchObject({ sequence: 2, admins: pinned.admins });
-  await expect(
-    acceptAccess(change.metadata, rekeyed, null, { rekeyed: true }),
-  ).rejects.toThrow("not signed by a trusted key");
-  await expect(
-    acceptAccess(change.metadata, rekeyed, null, {
-      rekeyed: true,
-      unlocker: (await admin(8, "second")).recipient,
-    }),
+    acceptAccess(await signed(second, "change"), rekeyed, pinned),
   ).rejects.toThrow("not signed by a trusted key");
   expect(
-    await acceptAccess(change.metadata, rekeyed, null, {
-      rekeyed: true,
-      unlocker: owner.recipient,
-    }),
-  ).not.toBeNull();
+    await acceptAccess(await signed(owner, "change"), rekeyed, pinned),
+  ).toMatchObject({ sequence: 2 });
 });
 
-test("seed recipient ids are domain separated exactly as Flow ID derives them", async () => {
+test("seed recipient ids are domain separated exactly as NOTE's server derives them", async () => {
   const owner = await admin(7, "owner");
   const seed = new Uint8Array(32).fill(3);
   const device = await createSeedRecipient(seed, "device", "Work laptop");
@@ -416,7 +392,7 @@ test("seed recipient ids are domain separated exactly as Flow ID derives them", 
   expect(device.id).toBe(
     createHash("sha256")
       .update("flow-note/v3/seed-recipient", "utf8")
-      .update(Buffer.from(device.signPublicKey ?? "", "base64url"))
+      .update(Buffer.from(device.signPublicKey, "base64url"))
       .digest("base64url"),
   );
   const agent = await createSeedRecipient(new Uint8Array(32).fill(5), "agent");
@@ -446,10 +422,7 @@ test("seed recipient ids are domain separated exactly as Flow ID derives them", 
     "change",
     2,
   );
-  expect(await openWithSeed(enrolled.header, seed, did)).toEqual({
-    key,
-    version: 3,
-  });
+  expect(await openWithSeed(enrolled.header, seed, did)).toEqual(key);
   await expect(
     openWithSeed(enrolled.header, new Uint8Array(32).fill(9), did),
   ).rejects.toThrow("cannot unlock");
@@ -459,7 +432,7 @@ test("seed recipient ids are domain separated exactly as Flow ID derives them", 
   await expect(access(owner, [device])).rejects.toThrow(
     "Access signer must remain an admin",
   );
-  const undomained = encode(sha256(decode(device.signPublicKey ?? "")));
+  const undomained = encode(sha256(decode(device.signPublicKey)));
   await expect(
     acceptAccess(
       (
@@ -475,96 +448,6 @@ test("seed recipient ids are domain separated exactly as Flow ID derives them", 
       null,
     ),
   ).rejects.toThrow("not signed by a trusted key");
-});
-
-test("a legacy passkey upgrades itself only with proof it holds its box key", async () => {
-  const prf = new Uint8Array(32).fill(8);
-  const owner = await admin(7, "owner");
-  const second = await passkeyAdmin(prf, "second", did);
-  const legacy: VaultRecipient = {
-    id: second.recipient.id,
-    kind: "passkey",
-    role: "admin",
-    boxPublicKey: second.recipient.boxPublicKey,
-  };
-  const migrated = await access(owner, [owner.recipient, legacy], "migrate");
-  const pinned = await acceptAccess(migrated.metadata, context, null);
-  expect(pinned.admins).toHaveLength(1);
-  const upgradeOf = async (
-    binding: Awaited<ReturnType<typeof passkeyBinding>>,
-  ) =>
-    createAccess(key, context, {
-      kind: "upgrade",
-      sequence: 2,
-      recipients: [owner.recipient, second.recipient],
-      signer: second,
-      binding,
-    });
-  const proven = await upgradeOf(
-    await passkeyBinding(prf, "second", context, second.recipient),
-  );
-  const upgraded = await acceptAccess(proven.metadata, context, pinned);
-  expect(upgraded.admins).toHaveLength(2);
-  expect(
-    await accessSaltFor(
-      {
-        ...proven.metadata,
-        statement: { ...proven.metadata.statement, binding: undefined },
-      },
-      context,
-    ),
-  ).not.toBe(proven.header.accessSalt);
-  const impostor = await admin(9, "impostor");
-  const claimed = {
-    ...legacy,
-    signPublicKey: impostor.recipient.signPublicKey,
-  };
-  const forgeries = [
-    await upgradeOf(
-      await passkeyBinding(prf, "other", context, second.recipient),
-    ),
-    await createAccess(key, context, {
-      kind: "upgrade",
-      sequence: 2,
-      recipients: [owner.recipient, claimed],
-      signer: { recipient: claimed, privateKey: impostor.privateKey },
-      binding: await passkeyBinding(
-        new Uint8Array(32).fill(9),
-        "impostor",
-        context,
-        claimed,
-      ),
-    }),
-    await createAccess(key, context, {
-      kind: "upgrade",
-      sequence: 2,
-      recipients: [
-        owner.recipient,
-        second.recipient,
-        (await admin(10, "extra")).recipient,
-      ],
-      signer: second,
-      binding: await passkeyBinding(prf, "second", context, second.recipient),
-    }),
-  ];
-  for (const forged of forgeries)
-    await expect(
-      acceptAccess(forged.metadata, context, pinned),
-    ).rejects.toThrow("not signed by a trusted key");
-  const seed = await passkeySeed(
-    prf,
-    "second",
-    did,
-    "flow-note/v2/access-recipient",
-  );
-  expect(
-    sodium.memcmp(
-      sodium.crypto_sign_ed25519_pk_to_curve25519(
-        sodium.crypto_sign_seed_keypair(seed).publicKey,
-      ),
-      decode(second.recipient.boxPublicKey),
-    ),
-  ).toBe(true);
 });
 
 test("recovery keeps only the recipients a pin already trusted", async () => {
