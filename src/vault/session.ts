@@ -2475,8 +2475,8 @@ export class VaultSession {
   /**
    * Where the host's revision of an item stands against this device's.
    * `older`: this device already published or took exactly that revision, so
-   * its own came after it, and publishing its own again loses nothing.
-   * `undecided`: the counter is lower than one the host held before, but this
+   * its own came after it, whatever their counters say, and publishing its
+   * own again loses nothing. `undecided`: the counter is lower than one the host held before, but this
    * device never saw the revision. It may be an older one, or another
    * device's new edit on top of an older one, and nothing in it says which.
    */
@@ -2492,16 +2492,17 @@ export class VaultSession {
       pending?.baseCid === remote.cid
     )
       return "current";
-    const { revisionCounter } = await this.read(storedRemote(remote), false);
-    if ((revisionCounter ?? 0) >= (await this.heldCounter(observed, pending)))
-      return "current";
     const digest = await revisionDigest(remote.record);
-    return (await this.database.published.get(digest)) ? "older" : "undecided";
+    if (await this.database.published.get(digest)) return "older";
+    const { revisionCounter } = await this.read(storedRemote(remote), false);
+    return (revisionCounter ?? 0) < (await this.heldCounter(observed, pending))
+      ? "undecided"
+      : "current";
   }
   /**
-   * `wentBack`: the host lost something this device knows it held, so a
-   * newer revision may have been written without this device's own, which is
-   * kept beside it. `keepBoth`: the person chose to keep an `undecided`
+   * `wentBack`: the host lost a version this device knows it held, so this
+   * revision may have been written without this device's own, which is kept
+   * beside it. `keepBoth`: the person chose to keep an `undecided`
    * revision (`placeRemote`) beside this device's.
    */
   async applyRemote(
@@ -2525,7 +2526,10 @@ export class VaultSession {
       throw new Error("Invalid tombstone");
     const observed = await this.database.items.get(record.id);
     const pending = await this.database.outbox.get(record.id);
-    if (pending?.baseCid === remote.cid) return;
+    if (pending?.baseCid === remote.cid) {
+      await this.database.ahead.delete(record.id);
+      return;
+    }
     let overwritten = false;
     if (observed && observed.revision !== record.revision) {
       const current = await this.read(observed);
@@ -2552,12 +2556,12 @@ export class VaultSession {
           stored,
         );
         await this.database.published.put({ digest });
+        await this.database.ahead.delete(record.id);
         this.reportTrustLoss(lost);
         return;
       }
       overwritten =
         wentBack &&
-        !current.trashed &&
         current.kind !== "folder" &&
         !sameBytes(current.bytes, remoteItem.bytes);
     }
@@ -2594,6 +2598,7 @@ export class VaultSession {
         this.database.history,
         this.database.historyState,
         this.database.published,
+        this.database.ahead,
       ],
       async () => {
         const current = await this.database.items.get(record.id);
@@ -2610,6 +2615,7 @@ export class VaultSession {
         });
         await this.database.outbox.delete(record.id);
         await this.database.published.put({ digest });
+        await this.database.ahead.delete(record.id);
         // The replaced row stays restorable, and a later reuse of its revision id stays detectable.
         if (current && remoteItem.kind === "note")
           await this.database.retainHistory(current);

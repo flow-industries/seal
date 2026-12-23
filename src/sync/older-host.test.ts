@@ -11,7 +11,14 @@ import {
 import { synchronizedRuntime } from "../app/synchronized-runtime.ts";
 import { createVaultKey } from "../crypto/index.ts";
 import { createSession, type VaultSession } from "../vault/session.ts";
-import { VaultDatabase } from "../vault/storage.ts";
+import {
+  databaseName,
+  pendingWrites,
+  retireEarlierEpochs,
+  revisionDigest,
+  strandedEdits,
+  VaultDatabase,
+} from "../vault/storage.ts";
 import { SyncFailure } from "./records.ts";
 import { VaultSyncEngine } from "./vault-engine.ts";
 import type {
@@ -23,6 +30,7 @@ Dexie.dependencies.indexedDB = indexedDB;
 Dexie.dependencies.IDBKeyRange = IDBKeyRange;
 
 const owner = "did:plc:older-host";
+const encoder = new TextEncoder();
 const closing: (() => void)[] = [];
 afterEach(() => {
   for (const close of closing.splice(0)) close();
@@ -75,7 +83,37 @@ async function devices(count: number) {
     });
     return { session, engine };
   });
-  return { server, opened };
+  /** The device after its app restarted: a new session over the same local database. */
+  const reopened = (index: number) => {
+    opened[index].engine.stop();
+    opened[index].session.lock();
+    const session = createSession({ owner, vault, key });
+    Object.defineProperty(session, "database", {
+      value: new VaultDatabase(owner, `${vault}-${index}`),
+    });
+    const engine = new VaultSyncEngine(session, server.transport);
+    closing.push(() => {
+      engine.stop();
+      session.lock();
+    });
+    return { session, engine };
+  };
+  return { server, opened, vault, reopened };
+}
+async function attached(
+  { session, engine }: { session: VaultSession; engine: VaultSyncEngine },
+  id: string,
+  ...texts: string[]
+) {
+  for (const text of texts) {
+    const row = await session.database.items.get(id);
+    const base = row && {
+      revision: row.revision,
+      digest: await revisionDigest(row),
+    };
+    await session.saveAsset(id, "file.bin", encoder.encode(text), base);
+    await engine.sync();
+  }
 }
 const sources = async (session: VaultSession) =>
   (await session.export())
@@ -249,6 +287,141 @@ test("a revision written past this device's own, on a host that went back, keeps
     "second",
     "steady, newer",
   ]);
+});
+
+for (const [kind, write] of [
+  ["note", edited],
+  ["attachment", attached],
+] as const)
+  test.each(["open", "restarted", "read-only"] as const)(
+    `an undecided ${kind} the other device then writes past keeps this device's version beside it (%s)`,
+    async (how) => {
+      const { server, opened, reopened } = await devices(2);
+      const [first, other] = opened;
+      const id =
+        kind === "note"
+          ? await first.session.create("note.md")
+          : crypto.randomUUID();
+      await write(first, id, "first");
+      const backup = server.backup();
+      await write(first, id, "second", "third");
+      server.restore(backup);
+      // The read-only sync sees the older record itself; the others see the edit made on it.
+      if (how === "read-only")
+        expect((await first.engine.sync(false)).behind).toBe(1);
+      await other.engine.sync();
+      await write(other, id, "other 2");
+      if (how !== "read-only") {
+        await first.engine.sync();
+        expect(first.engine.undecided()).toEqual([id]);
+      }
+      await write(other, id, "other 3", "other 4");
+      const known = how === "restarted" ? reopened(0) : first;
+      await known.engine.sync();
+      expect(await sources(known.session)).toEqual(["other 4", "third"]);
+      expect(await known.session.database.ahead.count()).toBe(0);
+      await known.engine.sync();
+      await other.engine.sync();
+      expect(await sources(other.session)).toEqual(["other 4", "third"]);
+    },
+  );
+
+test("while one note is undecided, another device's edits of other notes leave no copies", async () => {
+  const { server, opened } = await devices(2);
+  const [known, other] = opened;
+  const id = await known.session.create("note.md");
+  const steady = await known.session.create("steady.md");
+  await edited(known, id, "first");
+  const backup = server.backup();
+  await edited(known, id, "second", "third");
+  server.restore(backup);
+  await other.engine.sync();
+  await edited(other, id, "elsewhere");
+  await known.session.save(steady, "unsent");
+  await known.engine.sync();
+  expect(await known.session.database.ahead.toArray()).toEqual([{ id }]);
+  await other.engine.sync();
+  for (const text of ["steady 1", "steady 2"]) {
+    await edited(other, steady, text);
+    await known.engine.sync();
+    expect(await sources(known.session)).toEqual([text, "third"]);
+  }
+  expect(known.engine.undecided()).toEqual([id]);
+});
+
+test("a deletion the person accepted isn't undone when the host returns the note's old revision", async () => {
+  const { server, opened } = await devices(2);
+  const [known, other] = opened;
+  const id = await known.session.create("note.md");
+  await edited(known, id, "first");
+  const backup = server.backup();
+  await edited(known, id, "2", "3", "4", "5");
+  const full = server.backup();
+  server.restore(backup);
+  await other.engine.sync();
+  await other.session.permanentRemove(id);
+  await other.engine.sync();
+  await known.engine.sync();
+  expect(known.engine.undecided()).toEqual([id]);
+  await known.engine.keepBoth();
+  await known.engine.sync();
+  const drafts = await known.session.listNotes();
+  expect(drafts).toHaveLength(1);
+  expect(drafts[0]?.id).not.toBe(id);
+
+  server.restore(full);
+  expect((await known.engine.sync()).restored).toBe(true);
+  expect(await known.session.listNotes()).toEqual(drafts);
+});
+
+test("a revision this device already had is older whatever its counter, and leaves no copy", async () => {
+  const { server, opened } = await devices(2);
+  const [known, other] = opened;
+  const id = await known.session.create("note.md");
+  await edited(known, id, "first");
+  const backup = server.backup();
+  await edited(known, id, "2", "3", "4");
+  const full = server.backup();
+  server.restore(backup);
+  await other.engine.sync();
+  await edited(other, id, "elsewhere");
+  await known.engine.sync();
+  await known.engine.keepBoth();
+  await known.engine.sync(false);
+  await known.session.save(id, "5");
+  server.restore(full);
+  await known.engine.sync();
+  expect(await sources(known.session)).toEqual(["5", "elsewhere"]);
+  expect(await known.session.database.outbox.count()).toBe(0);
+});
+
+test("a version only this device still has counts as unsent, and outlives a re-key until it is discarded", async () => {
+  const { server, opened, vault } = await devices(2);
+  const [known, other] = opened;
+  const name = `${vault}-0`;
+  const id = await known.session.create("note.md");
+  await edited(known, id, "first");
+  const backup = server.backup();
+  await edited(known, id, "second", "third");
+  expect(await pendingWrites(owner, name, 1)).toBe(0);
+  server.restore(backup);
+  await other.engine.sync();
+  await edited(other, id, "elsewhere");
+  await known.engine.sync();
+  expect(known.session.database.name).toBe(databaseName(owner, name, 1));
+  expect(await known.session.database.outbox.count()).toBe(0);
+  expect(await pendingWrites(owner, name, 1)).toBe(1);
+  expect(await retireEarlierEpochs(owner, name, 2)).toEqual({
+    epoch: 1,
+    count: 1,
+  });
+  expect(await known.session.open(id)).toBe("third");
+  const file = JSON.parse(await (await strandedEdits(owner, name, 1)).text());
+  expect(file.edits.map((edit: { id: string }) => edit.id)).toEqual([id]);
+
+  await known.engine.keepBoth();
+  await known.engine.sync();
+  expect(await pendingWrites(owner, name, 1)).toBe(0);
 });
 
 test("a host that keeps returning the older copy gets it back once, then sync stops and says so", async () => {

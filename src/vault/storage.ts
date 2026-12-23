@@ -176,9 +176,10 @@ async function retireVaultDatabase(
         database.history,
         database.historyState,
         database.published,
+        database.ahead,
       ],
       async () => {
-        const pending = await database.outbox.count();
+        const pending = (await database.unsent()).length;
         if (pending) return pending;
         await Promise.all([
           database.items.clear(),
@@ -235,7 +236,7 @@ export async function deleteVaultDatabases(
     ),
   );
 }
-/** Local edits in one epoch's database that haven't reached the PDS yet. */
+/** Items in one epoch's database with a version the PDS lacks: edits not sent yet, and versions it lost. */
 export async function pendingWrites(
   owner: string,
   vault: string,
@@ -245,7 +246,7 @@ export async function pendingWrites(
   if (!(await databaseExists(owner, vault, epoch, storage))) return 0;
   const database = new VaultDatabase(owner, vault, epoch, storage);
   try {
-    return await database.outbox.count();
+    return (await database.unsent()).length;
   } finally {
     database.close();
   }
@@ -259,7 +260,13 @@ export async function strandedEdits(
 ): Promise<Blob> {
   const database = new VaultDatabase(owner, vault, epoch, storage);
   try {
-    const rows = await database.outbox.toArray();
+    const pending = await database.outbox.toArray();
+    const sent = new Set(pending.map(({ id }) => id));
+    const lost = (await database.unsent()).filter((id) => !sent.has(id));
+    const rows = [
+      ...pending,
+      ...(await database.items.where("id").anyOf(lost).toArray()),
+    ];
     return new Blob(
       [
         JSON.stringify({
@@ -317,6 +324,12 @@ export class VaultDatabase extends Dexie {
    * returns one of them again went back, and holds nothing new.
    */
   published!: Table<{ digest: string }, string>;
+  /**
+   * Items whose version here the host held and then lost. An edit another
+   * device made meanwhile was made without that version, so the mark stays,
+   * across restarts, until the host has it again or the two were reconciled.
+   */
+  ahead!: Table<{ id: string }, string>;
   constructor(owner: string, vault: string, epoch = 1, storage?: VaultStorage) {
     super(
       databaseName(owner, vault, epoch, storage?.namespace),
@@ -363,7 +376,7 @@ export class VaultDatabase extends Dexie {
             item.localVersion = crypto.randomUUID();
           }),
       );
-    this.version(4).stores({ published: "digest" });
+    this.version(4).stores({ published: "digest", ahead: "id" });
     // Ciphertext can change without a new revision (repair), as can baseCid (acknowledgement).
     this.items.hook("creating", (_key, item) => {
       item.localVersion = crypto.randomUUID();
@@ -402,6 +415,15 @@ export class VaultDatabase extends Dexie {
         return item;
       });
     });
+  }
+  /** The items with a version here that the host lacks: edits not sent yet, and `ahead`. */
+  async unsent(): Promise<string[]> {
+    return [
+      ...new Set([
+        ...(await this.outbox.toCollection().primaryKeys()),
+        ...(await this.ahead.toCollection().primaryKeys()),
+      ]),
+    ];
   }
   subscribe(table: "items" | "outbox", listener: () => void): () => void {
     const changed = (parts: ObservabilitySet) => {

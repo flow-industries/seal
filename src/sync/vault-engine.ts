@@ -110,8 +110,14 @@ export class VaultSyncEngine {
         }
         this.quarantine = quarantined;
         const held: SnapshotEntry[] = [];
-        const apply: (() => Promise<void>)[] = [];
-        behind = snapshot ? await this.missing(snapshot.entries) : 0;
+        const apply: { id: string; run: () => Promise<void> }[] = [];
+        const older = snapshot ? await this.missing(snapshot.entries) : [];
+        const settled: string[] = [];
+        const { database } = this.session;
+        const marked = new Set(
+          await database.ahead.toCollection().primaryKeys(),
+        );
+        let wentBack = false;
         for (const { remote, blobs, entry } of incoming) {
           if (this.stopped) return halted();
           const local = await this.session.database.items.get(remote.record.id);
@@ -123,25 +129,39 @@ export class VaultSyncEngine {
           if (local?.revision === remote.record.revision) {
             if (!local.author && remote.record.author)
               await this.session.adoptAuthor(remote.record);
+            settled.push(entry.id);
             continue;
           }
           const place = await this.session.placeRemote(remote);
-          if (place === "older") behind++;
+          if (place === "older") older.push(entry.id);
           else if (
             place === "undecided" &&
             !this.keep.has(await revisionDigest(entry))
           )
             held.push(entry);
           else
-            apply.push(() =>
-              this.session.applyRemote(remote, blobs, {
-                wentBack: behind + held.length > 0,
-                keepBoth: place === "undecided",
-              }),
-            );
+            apply.push({
+              id: entry.id,
+              run: () =>
+                this.session.applyRemote(remote, blobs, {
+                  wentBack: wentBack || marked.has(entry.id),
+                  keepBoth: place === "undecided",
+                }),
+            });
         }
         this.held = held;
-        for (const run of apply) {
+        behind = older.length;
+        const ahead = [...older, ...held.map((entry) => entry.id)];
+        // Only the sync that first sees the host go back doubts every other change it brings; later ones follow what that sync put back.
+        wentBack = ahead.some((id) => !marked.has(id));
+        if (wentBack) ahead.push(...apply.map(({ id }) => id));
+        await database.transaction("rw", database.ahead, async () => {
+          await database.ahead.bulkDelete(
+            settled.filter((id) => marked.has(id)),
+          );
+          await database.ahead.bulkPut(ahead.map((id) => ({ id })));
+        });
+        for (const { run } of apply) {
           if (this.stopped) return halted();
           await run();
         }
@@ -156,7 +176,7 @@ export class VaultSyncEngine {
         if (behind && snapshot && this.restoredOver.has(snapshot.cid))
           return { ...halted(), blocked: "older-copy" };
         if (!save) return halted();
-        const captured = await captureSnapshot(this.session.database);
+        const captured = await captureSnapshot(database);
         const carried = [...quarantined, ...held];
         const untouched = new Set(carried.map((entry) => entry.id));
         // An edit that lands on an unreadable item after it was set aside waits for the next sync to set it aside too.
@@ -176,20 +196,19 @@ export class VaultSyncEngine {
         const digests = await Promise.all(
           entries.filter(({ id }) => sent.has(id)).map(revisionDigest),
         );
-        await this.session.database.transaction(
+        await database.transaction(
           "rw",
-          this.session.database.items,
-          this.session.database.outbox,
-          this.session.database.published,
+          [database.items, database.outbox, database.published, database.ahead],
           async () => {
-            await this.session.database.published.bulkPut(
+            await database.published.bulkPut(
               digests.map((digest) => ({ digest })),
             );
+            await database.ahead.bulkDelete(older);
             const published = new Map(
               entries.map((entry) => [entry.id, entry]),
             );
             for (const { id, revision } of pending)
-              await this.session.database.acknowledge(
+              await database.acknowledge(
                 id,
                 revision,
                 revision,
@@ -215,14 +234,14 @@ export class VaultSyncEngine {
     }
     return halted();
   }
-  /** How many items the host held, by this device's own account, that `entries` no longer has. */
-  private async missing(entries: readonly SnapshotEntry[]): Promise<number> {
+  /** The items the host held, by this device's own account, that `entries` no longer has. */
+  private async missing(entries: readonly SnapshotEntry[]): Promise<string[]> {
     const { items, outbox } = this.session.database;
     const present = new Set(entries.map((entry) => entry.id));
     const lacking = (await items.toCollection().primaryKeys()).filter(
       (id) => !present.has(id),
     );
     const waiting = await outbox.bulkGet(lacking);
-    return waiting.filter((edit) => edit?.baseCid !== null).length;
+    return lacking.filter((_, index) => waiting[index]?.baseCid !== null);
   }
 }

@@ -70,7 +70,9 @@ A host restored from a backup returns an older record. A device never takes olde
 
 - **It knows the revision.** The device published or read exactly that revision before, or the record lacks an item it knows the host held. It publishes its own version again, unchanged and with its original signature. `restoredAt()` then says when, for a line such as `RESTORED_NEWER`; the status is `SYNCED`. Until that save lands, the status isn't. A device that holds only part of the newer history puts back its part, and the others put back theirs.
 - **It can't place the revision.** It may be an older one the device never saw, or another device's edit made after the host went back. The device replaces neither. Those items (`undecided()`) wait with their edits under `SYNC_UNDECIDED`, and everything else syncs. They continue once the host moves on, or once the person chooses `keepBoth()`, which saves the host's version as a copy beside this device's.
-- **Another device already wrote past it.** That revision wins the item, and this device's text is kept beside it as a conflict copy.
+- **Another device already wrote past it.** That revision wins the item, and this device's version is kept beside it as a conflict copy. The device remembers, across restarts, which of its versions the host lost, so this also holds when the other device goes on writing while an item waits.
+
+Until the host has such a version again, it counts as unsent: a re-key by someone else leaves it in `stranded`, like any other edit.
 
 The device client hands out only the session's own operations: read, save, rename, trash, merge or extract, and sync. It never exposes raw entries, keys or a signer. It signs only what the device itself wrote: moving, trashing or merging another admin's code writes it unsigned and reports a `TrustLoss`.
 
