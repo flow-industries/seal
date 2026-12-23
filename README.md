@@ -51,6 +51,8 @@ The device also looks for changes on its own every 30 seconds, and saves its edi
 
 - `SYNC_CONNECTION_FAILED`: the PDS or NOTE couldn't be reached, or answered with an outage. The next attempt follows on the same cadence, or after the wait the server named. A write cut off this way may still have landed, and the next sync reads what did.
 - `SYNC_BUSY`: NOTE has too many uploads in flight. One more sync follows after its `Retry-After`, held to 1–60 seconds (5 when it sent none); automatic syncs wait for it, and `sync()` goes at once.
+- `SYNC_OLDER_COPY`: the account's host took this device's newer items and then returned the same older copy again. Saves stop, and edits stay on this device, until it returns another record or the vault is opened again.
+- `SYNC_UNDECIDED`: the host holds a version of some items that this device can't place. See below.
 - `SYNC_RECONNECT_REQUIRED`: NOTE may no longer save for this account. The device keeps reading, and its edits stay local until the person signs in to NOTE again.
 - `SYNC_QUOTA_REACHED`, `SYNC_RATE_LIMITED`, `SYNC_TOO_LARGE` and `SYNC_HOST_SIZE`: the save was refused, and automatic syncs back off, from one minute up to thirty. `parseSyncBackoff` reads the refusal and when it is tried again, and `refusalDetail()` gives the PDS's own words when it sent any.
 
@@ -61,6 +63,16 @@ A device call that throws, such as `openDeviceVault` when the connection fails, 
 By default, a base the device can still place on an older revision counts as an edit of that revision. So an edited save made on a view that is no longer current replaces whatever landed since, including another device's edit that a sync brought in after you read; the newer text survives only in local history. To push changes planned from an earlier read, use compare-and-swap. Pass `{ current: true }` to `saveNote` or `saveAttachment`, or pass the base as the last argument of `rename(id, path, base)` or `remove(id, base)`. Each then throws `NoteChangedError` unless the base names the stored revision itself. It also throws when a sync lands while the write is committing, even one that brought in an unrelated note, so the expected handling is the same either way: read again and retry.
 
 Attachments follow the same rules. `listAttachments()` lists them without their bytes (`id`, `path`, `mime`, `size`, `revision`, `digest`), `readAttachment(id)` returns one's bytes, and `saveAttachment({ id, path, bytes, revision, digest })` resolves with the new revision. `rename` and `remove` take a note or an attachment. Moving a note rewrites the links to it; moving an attachment leaves them as written, so save the notes that link to it. If your editor already rewrote links for the new names, push the rewritten notes as they are and tell the move which notes to leave alone: `repairLinks` in the options of `rename(id, path, base, options)` or `saveNote(note, options)` takes `true` (the default, repair every linking note), `false` (repair none), or a function that receives each linking note's path and returns whether to repair it. Repairing a note the editor already fixed would re-target its links wherever names swap or chain. Obsidian, with "Automatically update internal links" on, rewrites only the `.md` notes it indexes, so for a move it made pass `(path) => !path.endsWith(".md")`, and NOTE still repairs `.mdx` notes; for a move it didn't see, keep the default. A `rename` to the path the item already has writes nothing and resolves with its current revision, so it is safe to call as an idempotent "be here" step.
+
+### When the account's host goes back
+
+A host restored from a backup returns an older record. A device never takes older text over its own:
+
+- **It knows the revision.** The device published or read exactly that revision before, or the record lacks an item it knows the host held. It publishes its own version again, unchanged and with its original signature. `restoredAt()` then says when, for a line such as `RESTORED_NEWER`; the status is `SYNCED`. Until that save lands, the status isn't. A device that holds only part of the newer history puts back its part, and the others put back theirs.
+- **It can't place the revision.** It may be an older one the device never saw, or another device's edit made after the host went back. The device replaces neither. Those items (`undecided()`) wait with their edits under `SYNC_UNDECIDED`, and everything else syncs. They continue once the host moves on, or once the person chooses `keepBoth()`, which saves the host's version as a copy beside this device's.
+- **Another device already wrote past it.** That revision wins the item, and this device's version is kept beside it as a conflict copy. The device remembers, across restarts, which of its versions the host lost, so this also holds when the other device goes on writing while an item waits.
+
+Until the host has such a version again, it counts as unsent: a re-key by someone else leaves it in `stranded`, like any other edit.
 
 The device client hands out only the session's own operations: read, save, rename, trash, merge or extract, and sync. It never exposes raw entries, keys or a signer. It signs only what the device itself wrote: moving, trashing or merging another admin's code writes it unsigned and reports a `TrustLoss`.
 
@@ -102,7 +114,7 @@ For example, `import { createSession } from "@flow-industries/seal/internal/vaul
 - **NOTE's server.** It never receives a key, a seed or plaintext. It refuses a device's write that changes an access slot, and nothing it signs or issues is ever key material.
 - **Authorship.** Every revision is signed by whoever wrote it. Code in a note runs only when an admin the session trusts signed its exact revision. A write never signs code it didn't type: moving, trashing or merging another admin's code writes it unsigned and reports a `TrustLoss`.
 - **Custody.** A device seed and its device tokens are bearer secrets. Keep them outside the vault folder, in the OS keychain or Electron `safeStorage`.
-- **Limit.** Authenticated encryption proves integrity, not freshness. A fresh device can't tell a replay of an older authenticated state within the same epoch.
+- **Limit.** Authenticated encryption proves integrity, not freshness. A fresh device can't tell a replay of an older authenticated state within the same epoch. A device that already opened the vault can (see above), but a host that goes back past a change to who has access still locks it.
 
 ## Frozen formats
 

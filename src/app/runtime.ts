@@ -117,6 +117,21 @@ export interface NoteRuntime {
   access?(): VaultAccessView;
   /** Entries the last sync couldn't read; they stay out of this device until a re-key drops them. */
   unreadable?(): number;
+  /**
+   * When this device last put its newer items back after the account's host
+   * returned an older copy (`RESTORED_NEWER`), in ms since the epoch. It stays
+   * until the notepad closes or it happens again; the status is `SYNCED`.
+   */
+  restoredAt?(): number | undefined;
+  /** The items behind `SYNC_UNDECIDED`, as of the last sync. */
+  undecided?(): string[];
+  /**
+   * The person's answer to `SYNC_UNDECIDED`: the host's version of each of
+   * those items, exactly as last read, becomes a copy beside this device's,
+   * and both are saved. An item deleted on the host keeps this device's
+   * version as a recovered draft instead.
+   */
+  keepBoth?(): Promise<SyncReport>;
   lock(): void;
 }
 /** What one sync achieved. */
@@ -159,6 +174,20 @@ export const SYNC_HOST_SIZE =
 export const SYNC_RECONNECT_REQUIRED = "Saved locally · Reconnect to sync";
 /** No complete answer came back, or the server stopped receiving the request; the cause may be on either side. Sync keeps its normal cadence. */
 export const SYNC_CONNECTION_FAILED = "Saved locally · Connection failed";
+/** What to say while `restoredAt` is set. Other devices put back what only they hold. */
+export const RESTORED_NEWER =
+  "Your account’s server returned an older copy. This device restored the newer one.";
+/** The host took this device's newer items and then returned the same older copy again. Saves stop until it returns another, or the notepad opens again. */
+export const SYNC_OLDER_COPY =
+  "Saved locally · Your account’s server keeps returning an older copy";
+/**
+ * The host holds a version of some items (`undecided`) that is either older
+ * than this device's or another device's edit of an older one. Those items
+ * wait, with their edits, until the host moves on or `keepBoth`; everything
+ * else syncs.
+ */
+export const SYNC_UNDECIDED =
+  "Saved locally · Can’t tell which version of some notes is newer";
 /** NOTE has too many uploads in flight for this account; each such answer gets one retry after its short wait. */
 export const SYNC_BUSY = "Saved locally · Syncing again in a moment";
 /**
@@ -242,6 +271,8 @@ export type SyncStatus =
   | typeof SYNC_BLOCKED
   | typeof SYNC_CONNECTION_FAILED
   | typeof SYNC_BUSY
+  | typeof SYNC_OLDER_COPY
+  | typeof SYNC_UNDECIDED
   | SyncBackoffStatus
   | typeof SYNC_RECONNECT_REQUIRED;
 

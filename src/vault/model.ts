@@ -47,6 +47,21 @@ export function boundedName(base: string, suffix: string): string {
   }
   return `${characters.join("")}${suffix}`;
 }
+/** A note's format, or what follows an attachment's last dot unless it holds a space or the name starts with that dot. */
+function extensionOf({ format, kind, name }: VaultItem): string {
+  if (format) return `.${format}`;
+  if (kind !== "asset") return "";
+  return /^.+(\.[^.\s]{1,16})$/u.exec(name)?.[1] ?? "";
+}
+/** `item`'s name with `marker` before its extension, so a copy still opens as what it is. */
+export function markedName(item: VaultItem, marker: string): string {
+  const extension = extensionOf(item);
+  const base =
+    extension && item.name.toLowerCase().endsWith(extension.toLowerCase())
+      ? item.name.slice(0, -extension.length)
+      : item.name;
+  return boundedName(base, ` ${marker}${extension}`);
+}
 export function paths(items: readonly VaultItem[]): Map<string, string> {
   const byId = new Map(items.map((item) => [item.id, item]));
   if (byId.size !== items.length) throw new Error("Duplicate item identifier");

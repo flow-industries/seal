@@ -1,4 +1,4 @@
-import { boundedName, paths, safeSegment, type VaultItem } from "./model.ts";
+import { markedName, paths, safeSegment, type VaultItem } from "./model.ts";
 export interface GraphRepair {
   id: string;
   reason: "missing-parent" | "cycle" | "collision" | "unsafe-name" | "depth";
@@ -67,20 +67,10 @@ export function repairGraph(items: readonly VaultItem[]): GraphRepairResult {
     const key = (name: string) =>
       `${item.parent ?? ""}\u0000${name.normalize("NFC").toLocaleLowerCase("en-US")}`;
     if (occupied.has(key(item.name))) {
-      const extension = item.format ? `.${item.format}` : "";
-      const base =
-        extension && item.name.toLowerCase().endsWith(extension)
-          ? item.name.slice(0, -extension.length)
-          : item.name;
       let ordinal = 2;
-      const candidate = (ordinal: number) => {
-        const suffix = ` conflict ${ordinal}${extension}`;
-        return boundedName(base, suffix);
-      };
-      let name = candidate(ordinal);
-      while (occupied.has(key(name))) {
-        name = candidate(++ordinal);
-      }
+      let name = markedName(item, `conflict ${ordinal}`);
+      while (occupied.has(key(name)))
+        name = markedName(item, `conflict ${++ordinal}`);
       item.name = name;
       mark(item, "collision");
     }

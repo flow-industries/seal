@@ -240,6 +240,12 @@ export interface DeviceVault {
   refusalDetail(): string | undefined;
   /** `SyncReport.unreadable` as of the last sync, this vault's own syncs included. */
   unreadable(): number;
+  /** When this device last put its newer items back over an older copy the account's host returned (`RESTORED_NEWER`), in ms since the epoch. */
+  restoredAt(): number | undefined;
+  /** The ids of the notes, attachments and folders behind `SYNC_UNDECIDED`, as of the last sync. */
+  undecided(): string[];
+  /** Keeps the host's version of each `undecided` item as a copy beside this device's, and saves both. Call it only on the person's choice. */
+  keepBoth(): Promise<SyncReport>;
   subscribeChanges(listener: () => void): () => void;
   /** Hears about every write that left another admin's code unsigned, or its links stale. */
   subscribeTrustLoss(listener: (loss: TrustLoss) => void): () => void;
@@ -754,6 +760,9 @@ function sessionVault(
     subscribe: (listener) => runtime.subscribe(listener),
     refusalDetail: () => runtime.refusalDetail(),
     unreadable: () => runtime.unreadable(),
+    restoredAt: () => runtime.restoredAt(),
+    undecided: () => runtime.undecided(),
+    keepBoth: () => tracked(() => runtime.keepBoth()),
     subscribeChanges: (listener) => runtime.subscribeChanges(listener),
     subscribeTrustLoss: (listener) => runtime.subscribeTrustLoss(listener),
     stop() {

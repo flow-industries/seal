@@ -8,7 +8,7 @@ export const kindNames = {
 } as const;
 /** Why a browser whose pin was trusted on first use can't change access, and what it can do instead. */
 export const UNTRUSTED_BROWSER =
-  "This browser trusted your notepad the first time it opened it, so it can’t change who has access. It can still read, write and download a recovery file.";
+  "This browser trusted your notepad the first time it opened it, so it can’t change who has access. It can still read and write.";
 /** The same, where the person isn't looking at Access, which holds the way out. */
 export const UNTRUSTED_BROWSER_ELSEWHERE = `${UNTRUSTED_BROWSER} To change who has access from here, reset your notepad to just this passkey under Access.`;
 export function recipientName(recipient: VaultRecipient, self?: string) {
