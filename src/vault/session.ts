@@ -2547,10 +2547,9 @@ export class VaultSession {
           (await this.heldCounter(observed, pending))
       )
         throw new Error("Authenticated stale revision rejected");
-      if (
-        (remoteItem.revisionCounter ?? 0) <= (current.revisionCounter ?? 1) &&
-        !remoteItem.permanent
-      ) {
+      const unseen =
+        (remoteItem.revisionCounter ?? 0) <= (current.revisionCounter ?? 1);
+      if (unseen && !remoteItem.permanent) {
         const copy = conflictCopy(
           { ...remoteItem, trashed: false, permanent: false },
           await this.liveFolders(),
@@ -2568,14 +2567,14 @@ export class VaultSession {
         this.reportTrustLoss(lost);
         return;
       }
+      // A revision written on top of this device's counts past it; one that doesn't was written without it.
       overwritten =
-        wentBack &&
+        (wentBack || unseen) &&
         current.kind !== "folder" &&
         !sameBytes(current.bytes, remoteItem.bytes);
     }
     const conflictingLocal =
-      pending ??
-      (observed && (remoteItem.permanent || overwritten) ? observed : null);
+      pending ?? (observed && overwritten ? observed : null);
     if (conflictingLocal && conflictingLocal.revision !== record.revision) {
       const local = await this.read(conflictingLocal);
       const folders = await this.liveFolders();

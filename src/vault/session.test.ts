@@ -1272,8 +1272,10 @@ test("typing on a note another device trashed or deleted is kept as a copy, name
     expect(fromDeleted?.path).toMatch(
       /^Deleted recovered draft [0-9a-f]{8}\.md$/u,
     );
-    // Sync already kept the phone's own copy of the deleted note as a recovered draft; the typing is kept beside it.
     const kept = await sources(phone);
+    expect(Object.keys(kept).sort()).toEqual(
+      [fromDeleted?.path ?? "", fromTrash?.path ?? ""].sort(),
+    );
     expect(kept[fromTrash?.path ?? ""]).toBe("# Trashed\n\ntyped");
     expect(kept[fromDeleted?.path ?? ""]).toBe("# Deleted\n\ntyped");
     expect(kept["Trashed.md"]).toBeUndefined();

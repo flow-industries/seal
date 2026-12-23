@@ -164,6 +164,67 @@ test("attachments stay inside the snapshot and deletion preserves an offline dra
   two.lock();
 });
 
+test("a note deleted for good leaves no draft or text on a device without unsent edits", async () => {
+  const { one, two, repo, a, b } = await pair();
+  try {
+    const id = await one.create("secret.md");
+    await one.save(id, "secret");
+    await one.import([
+      { path: "secret.bin", bytes: new TextEncoder().encode("secret picture") },
+    ]);
+    await a.sync();
+    await b.sync();
+    expect(await two.export()).toHaveLength(2);
+    for (const item of await one.database.items.toCollection().primaryKeys())
+      await one.permanentRemove(item);
+    await a.sync();
+    const { writes } = repo;
+    await b.sync();
+    await a.sync();
+    expect(repo.writes).toBe(writes);
+    for (const session of [one, two]) {
+      const items = await session.database.items.toArray();
+      expect(items.map((item) => item.recordType)).toEqual([
+        "game.flow.note.tombstone",
+        "game.flow.note.tombstone",
+      ]);
+      expect(await session.database.outbox.count()).toBe(0);
+    }
+  } finally {
+    a.stop();
+    b.stop();
+    one.lock();
+    two.lock();
+  }
+});
+test("an edit waiting in the trash stays there when another device deletes the note for good", async () => {
+  const { one, two, a, b } = await pair();
+  try {
+    const id = await one.create("trashed.md");
+    await one.save(id, "base");
+    await a.sync();
+    await b.sync();
+    await two.save(id, "unsent edit");
+    await two.remove(id);
+    await one.permanentRemove(id);
+    await a.sync();
+    await b.sync();
+    await a.sync();
+    for (const session of [one, two]) {
+      expect(await session.export()).toEqual([]);
+      expect(await session.listTrash()).toHaveLength(1);
+    }
+    const [draft] = await one.listTrash();
+    const restored = await one.restore(draft?.id ?? "");
+    expect(await one.open(restored)).toBe("unsent edit");
+  } finally {
+    a.stop();
+    b.stop();
+    one.lock();
+    two.lock();
+  }
+});
+
 test.each([2, 35])(
   "unequal concurrent save counts converge after %i local edits",
   async (count) => {

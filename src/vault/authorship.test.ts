@@ -28,7 +28,7 @@ import {
   type VaultSnapshotTransport,
 } from "../sync/vault-snapshot.ts";
 import { createSession, type TrustLoss, type VaultSession } from "./session.ts";
-import { revisionDigest } from "./storage.ts";
+import { revisionDigest, VaultDatabase } from "./storage.ts";
 
 Dexie.dependencies.indexedDB = indexedDB;
 Dexie.dependencies.IDBKeyRange = IDBKeyRange;
@@ -655,6 +655,109 @@ test("an imported module attachment carries its own signature", async () => {
     trusted.map(({ canonicalPath, runs }) => ({ canonicalPath, runs })),
   ).toEqual([{ canonicalPath: "view.ts", runs: true }]);
 });
+
+/** Two sessions that each edit one attachment of code, `mine` in this one and `theirs` in the other writer's, as sync leaves them in this one. */
+async function codeKeptBeside(
+  writer: "agent" | "device" | "unsigned" | "another passkey",
+  outcome: "their copy" | "my copy" | "one path" | "a deletion",
+) {
+  const w = await world();
+  const admin = await passkeyAdmin(new Uint8Array(32).fill(1), "admin", owner);
+  const other = await passkeyAdmin(new Uint8Array(32).fill(9), "other", owner);
+  const device = await seeded(2, "device", "Laptop");
+  const agent = await seeded(3, "agent", "Bot");
+  const { access } = await signedVault(
+    key,
+    { did: owner, vault: w.vault, epoch: 1 },
+    [admin.recipient, other.recipient, device.recipient, agent.recipient],
+    admin,
+  );
+  const signers = {
+    agent: agent.signer,
+    device: device.signer,
+    unsigned: undefined,
+    "another passkey": signerOf(other),
+  };
+  const open = (name: string, signer?: EntrySigner) => {
+    const session = w.open(signer, access.metadata);
+    Object.defineProperty(session, "database", {
+      value: new VaultDatabase(owner, `${w.vault}-${name}`),
+    });
+    return session;
+  };
+  const me = open("me", w.admin);
+  const them = open("them", signers[writer]);
+  const pds = remote([], access.metadata);
+  const id = crypto.randomUUID();
+  const write = async (
+    session: VaultSession,
+    item: string,
+    ...sources: string[]
+  ) => {
+    for (const source of sources) {
+      const held = await session.database.items.get(item);
+      await session.saveAsset(
+        item,
+        "view.ts",
+        encoder.encode(source),
+        held && (await shownBase(session, item)),
+      );
+    }
+  };
+  if (outcome === "one path") {
+    await write(them, crypto.randomUUID(), "theirs");
+    await pds.sync(them);
+    await write(me, id, "mine");
+  } else {
+    await write(me, id, "shared");
+    await pds.sync(me);
+    await pds.sync(them);
+    // The side with more edits keeps the item, so the other side's becomes the copy.
+    if (outcome === "their copy") {
+      await write(them, id, "theirs");
+      await write(me, id, "draft", "draft 2", "mine");
+    } else {
+      await write(them, id, "draft", "draft 2", "theirs");
+      await write(me, id, "mine");
+    }
+    if (outcome === "a deletion") await them.permanentRemove(id);
+    await pds.sync(them);
+  }
+  await pds.sync(me);
+  await pds.sync(me);
+  const kept: Record<string, { author?: string; runs: boolean }> = {};
+  for (const { id } of await me.listAssets()) {
+    const row = await me.database.items.get(id);
+    if (!row) throw new Error(`Missing ${id}`);
+    kept[new TextDecoder().decode(await me.openAsset(id))] = {
+      author: row.author?.recipientId,
+      runs: (await me.origin(row)).runs,
+    };
+  }
+  return { kept, me: w.admin.recipientId };
+}
+
+test.each(
+  (["agent", "device", "unsigned", "another passkey"] as const).flatMap(
+    (writer) =>
+      (["their copy", "my copy", "one path", "a deletion"] as const).map(
+        (outcome) => [writer, outcome] as const,
+      ),
+  ),
+)(
+  "code kept beside an edit (%s, %s) runs only when this device wrote it",
+  async (writer, outcome) => {
+    const { kept, me } = await codeKeptBeside(writer, outcome);
+    expect(kept.mine).toEqual({ author: me, runs: true });
+    if (outcome === "a deletion") {
+      expect(Object.keys(kept)).toEqual(["mine"]);
+      return;
+    }
+    expect(Object.keys(kept).sort()).toEqual(["mine", "theirs"]);
+    expect(kept.theirs?.runs).toBe(false);
+    expect(kept.theirs?.author).not.toBe(me);
+  },
+);
 
 test("a device signs only what it typed: not a move whose link repair rewrote the note, an unchanged save, or a stale view it didn't edit", async () => {
   const w = await world();

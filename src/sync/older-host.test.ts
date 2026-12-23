@@ -544,3 +544,37 @@ test("the status never says Synced while the host lacks a published note or hold
   expect(status).toBe(SYNCED);
   expect(await sources(session)).toEqual(["elsewhere", "third"]);
 });
+
+test("a deletion written without this device's version, after the host lost it, leaves that version as a draft", async () => {
+  const { server, opened } = await devices(2);
+  const [known, other] = opened;
+  const id = await known.session.create("note.md");
+  await edited(known, id, "first");
+  const backup = server.backup();
+  await edited(known, id, "second");
+  server.restore(backup);
+  await other.engine.sync();
+  await other.session.permanentRemove(id);
+  await other.engine.sync();
+  await known.engine.sync();
+  expect(known.engine.undecided()).toEqual([]);
+  await other.engine.sync();
+  for (const { session } of opened)
+    expect(await sources(session)).toEqual(["second"]);
+});
+
+test("a version this device put back is not kept as a draft when it is deleted later", async () => {
+  const { server, opened } = await devices(2);
+  const [known, other] = opened;
+  const id = await known.session.create("note.md");
+  await edited(known, id, "first");
+  const backup = server.backup();
+  await edited(known, id, "second");
+  server.restore(backup);
+  expect(await known.engine.sync()).toMatchObject({ restored: true });
+  await other.engine.sync();
+  await other.session.permanentRemove(id);
+  await other.engine.sync();
+  await known.engine.sync();
+  for (const { session } of opened) expect(await sources(session)).toEqual([]);
+});

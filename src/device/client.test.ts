@@ -663,7 +663,7 @@ describe("a device vault's writes follow the session's carry rules", () => {
         name: "Index.mdx",
         trashed: true,
         permanent: true,
-        revisionCounter: 2,
+        revisionCounter: 1,
       },
       "",
     );
