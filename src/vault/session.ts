@@ -1855,23 +1855,6 @@ export class VaultSession {
       const row = baseline.find((value) => value.id === id);
       if (row) return this.baseOf(row);
     }
-    // A device's move of a view it didn't edit, made before a newer revision arrived, keeps that revision's text.
-    const view = base;
-    const renamesOnly =
-      !!previous &&
-      source !== undefined &&
-      !provenance &&
-      !this.signsAsAdmin() &&
-      (await this.movesUneditedView(
-        previous,
-        baseline.find((value) => value.id === id),
-        source,
-        base,
-      ));
-    if (renamesOnly) {
-      source = undefined;
-      base = undefined;
-    }
     const { name, parent, folders } = this.folderForPath(path, visible);
     const timestamp = new Date().toISOString();
     const item: VaultItem = {
@@ -1973,7 +1956,7 @@ export class VaultSession {
     if (!row) throw new Error("Missing written note");
     this.wrote(id, base?.revision, row.revision);
     this.reportTrustLoss(lost);
-    return renamesOnly && view ? view : row;
+    return row;
   }
   /**
    * After a typed save that wrote nothing, the revision the caller's view
@@ -1989,24 +1972,6 @@ export class VaultSession {
     if (base && !sameBytes(item.bytes, (await this.read(stored)).bytes))
       return base;
     return this.baseOf(stored);
-  }
-  /**
-   * Whether a typed save to a new path carries, unedited, an older view than
-   * the stored row: writing its bytes would revert the newer text, so the
-   * save is only a rename.
-   */
-  private async movesUneditedView(
-    previous: VaultItem,
-    stored: StoredRevision | undefined,
-    source: string,
-    base: RevisionBase | undefined,
-  ): Promise<boolean> {
-    const bytes = new TextEncoder().encode(source);
-    if (!base || sameBytes(bytes, previous.bytes)) return false;
-    return (
-      (await this.typedHere({ ...previous, bytes }, stored, base)) ===
-      "unchanged"
-    );
   }
   /**
    * Keeps `bytes`, a change made on `shown`, beside a note another writer

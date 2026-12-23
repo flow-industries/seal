@@ -785,33 +785,6 @@ describe("a device vault's writes follow the session's carry rules", () => {
     });
   }, 30_000);
 
-  test("moving its own older view, unedited, only renames and keeps the text it saved since", async () => {
-    const { vault, losses, view, row, rows } = await carried();
-    const older = await view("Plain.md");
-    const { revision: newer } = await vault.saveNote({
-      ...older,
-      source: "# Plain, edited since",
-    });
-    const moved = await vault.saveNote({ ...older, path: "Sub/Plain.md" });
-    // The view the device holds is still the older one, so its next save is judged against that.
-    expect(moved).toEqual({
-      revision: older.revision ?? "",
-      digest: older.digest ?? "",
-    });
-    const plain = await row("plain");
-    expect(plain).toMatchObject({
-      name: "Plain.md",
-      text: "# Plain, edited since",
-    });
-    expect(plain?.revision).not.toBe(newer);
-    expect((await rows()).find((value) => value.name === "Sub")).toBeDefined();
-    expect((await view("Sub/Plain.md")).source).toBe("# Plain, edited since");
-    // Saving that older view again, unedited, writes nothing.
-    await vault.saveNote({ ...older, path: "Sub/Plain.md", ...moved });
-    expect((await row("plain"))?.revision).toBe(plain?.revision);
-    expect(losses).toEqual([]);
-  }, 30_000);
-
   test("saves, lists, reads, moves and trashes attachments under the notes' rules", async () => {
     const { vault, losses, row, view } = await carried();
     const png = new Uint8Array(300_000);
