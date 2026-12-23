@@ -1,12 +1,6 @@
-import { boundedName, newId, type VaultItem } from "../vault/model.ts";
+import { markedName, newId, type VaultItem } from "../vault/model.ts";
 export function conflictName(item: VaultItem, label = "conflict"): string {
-  const extension = item.format ? `.${item.format}` : "";
-  const base =
-    extension && item.name.toLowerCase().endsWith(extension)
-      ? item.name.slice(0, -extension.length)
-      : item.name;
-  const suffix = ` ${label} ${newId().slice(0, 8)}${extension}`;
-  return boundedName(base, suffix);
+  return markedName(item, `${label} ${newId().slice(0, 8)}`);
 }
 /** Beside `local` in its folder while that folder is one of the live `folders`, else at the top level. */
 function besideIn(local: VaultItem, folders: ReadonlySet<string>) {
