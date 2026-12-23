@@ -554,12 +554,14 @@ describe("a device vault's writes follow the session's carry rules", () => {
     const { vault, view } = await carried();
     expect(Object.keys(vault).sort()).toEqual([
       "compose",
+      "keepBoth",
       "listAttachments",
       "read",
       "readAttachment",
       "refusalDetail",
       "remove",
       "rename",
+      "restoredAt",
       "saveAttachment",
       "saveNote",
       "stop",
@@ -567,6 +569,7 @@ describe("a device vault's writes follow the session's carry rules", () => {
       "subscribeChanges",
       "subscribeTrustLoss",
       "sync",
+      "undecided",
       "unreadable",
     ]);
     expect((await view("A.mdx")).origin).toEqual({
