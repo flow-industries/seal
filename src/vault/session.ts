@@ -2324,7 +2324,13 @@ export class VaultSession {
   }
   async permanentRemove(id: string): Promise<void> {
     const stored = await this.database.items.get(id);
-    if (!stored) return;
+    if (stored) await this.bury(stored);
+  }
+  /** Replaces `stored` with a deletion that counts past it, written on top of `over` when that is what the host holds. */
+  private async bury(
+    stored: StoredRevision,
+    over?: StoredRevision,
+  ): Promise<void> {
     const item = await this.read(stored);
     const revision = newId();
     const prepared = await this.prepare(
@@ -2342,9 +2348,11 @@ export class VaultSession {
       {
         ...prepared,
         recordType: "game.flow.note.tombstone",
-        baseCid: stored.baseCid,
+        baseCid: over ? over.baseCid : stored.baseCid,
       },
       stored.sequence,
+      true,
+      over && { fromCid: stored.baseCid, revision: over },
     );
   }
   async validateRemote(
@@ -2588,6 +2596,13 @@ export class VaultSession {
             sequence: observed.sequence,
           });
       }
+    }
+    // Taken as it is, a deletion that counts lower than the text would lose to that text on a device that knows only the deletion, and the two would replace each other forever.
+    if (keepBoth && remoteItem.permanent && observed) {
+      await this.bury(observed, stored);
+      await this.database.published.put({ digest });
+      await this.database.ahead.delete(record.id);
+      return;
     }
 
     await this.database.transaction(

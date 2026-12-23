@@ -374,6 +374,45 @@ test("a deletion the person accepted isn't undone when the host returns the note
   expect(await known.session.listNotes()).toEqual(drafts);
 });
 
+test("a deletion the person accepted settles on every device when the host then returns the text", async () => {
+  const { server, opened } = await devices(2);
+  const [known, other] = opened;
+  const id = await known.session.create("note.md");
+  await edited(known, id, "first");
+  const backup = server.backup();
+  await edited(known, id, "2", "3", "4", "5");
+  const full = server.backup();
+  server.restore(backup);
+  await other.engine.sync();
+  await other.session.permanentRemove(id);
+  await other.engine.sync();
+  await known.engine.sync();
+  await known.engine.keepBoth();
+  await known.engine.sync();
+
+  server.restore(full);
+  await other.engine.sync();
+  for (const { engine } of [known, other, known, other]) await engine.sync();
+  const writes = server.writes();
+  for (const { engine } of [known, other, known, other]) await engine.sync();
+  expect(server.writes()).toBe(writes);
+  for (const { session } of opened)
+    expect((await session.listNotes()).some((note) => note.id === id)).toBe(
+      false,
+    );
+  expect(await sources(known.session)).toEqual(await sources(other.session));
+  expect(await sources(known.session)).toContain("5");
+});
+
+test("a mark for an item that never arrived doesn't count as unsent", async () => {
+  const { opened, vault } = await devices(1);
+  const [{ session, engine }] = opened;
+  await session.create("note.md");
+  await engine.sync();
+  await session.database.ahead.put({ id: "never-arrived" });
+  expect(await pendingWrites(owner, `${vault}-0`, 1)).toBe(0);
+});
+
 test("a revision this device already had is older whatever its counter, and leaves no copy", async () => {
   const { server, opened } = await devices(2);
   const [known, other] = opened;

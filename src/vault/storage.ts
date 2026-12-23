@@ -416,12 +416,13 @@ export class VaultDatabase extends Dexie {
       });
     });
   }
-  /** The items with a version here that the host lacks: edits not sent yet, and `ahead`. */
+  /** The items with a version here that the host lacks: edits not sent yet, and `ahead`. A sync that stopped early can leave a mark for an item that never arrived. */
   async unsent(): Promise<string[]> {
+    const marked = await this.ahead.toCollection().primaryKeys();
     return [
       ...new Set([
         ...(await this.outbox.toCollection().primaryKeys()),
-        ...(await this.ahead.toCollection().primaryKeys()),
+        ...(await this.items.where("id").anyOf(marked).primaryKeys()),
       ]),
     ];
   }
