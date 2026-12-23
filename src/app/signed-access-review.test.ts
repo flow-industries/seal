@@ -14,14 +14,8 @@ import {
   UNTRUSTED_ACCESS,
   type VaultRecipient,
 } from "../crypto/access.ts";
-import {
-  createRecoverySeed,
-  type RecoveryFile,
-} from "../crypto/index.ts";
-import {
-  accessHeaderCommitment,
-  deriveSeed,
-} from "../crypto/slots.ts";
+import { createRecoverySeed, type RecoveryFile } from "../crypto/index.ts";
+import { accessHeaderCommitment, deriveSeed } from "../crypto/slots.ts";
 import {
   readVerifiedVaultRoot,
   type VaultRecord,
@@ -203,7 +197,9 @@ async function recoverConfirmed(
     published: w.published.length,
     revocations: w.revocations.length,
   };
-  await expect(unlockVault(w.port, { recovery })).rejects.toBeInstanceOf(RecoveryConfirmationError);
+  await expect(unlockVault(w.port, { recovery })).rejects.toBeInstanceOf(
+    RecoveryConfirmationError,
+  );
   expect({
     prompts: w.prompts(),
     published: w.published.length,
@@ -251,9 +247,9 @@ describe("security review regressions", () => {
     await expect(unlockVault(w.port)).rejects.toThrow(
       "Vault header authentication failed",
     );
-    await expect(
-      unlockVault(w.port, { recovery: w.file }),
-    ).rejects.toThrow("Vault header authentication failed");
+    await expect(unlockVault(w.port, { recovery: w.file })).rejects.toThrow(
+      "Vault header authentication failed",
+    );
     expect(w.published).toEqual([]);
   });
 
@@ -263,19 +259,18 @@ describe("security review regressions", () => {
     const takeover = await signedVault(
       w.key,
       w.context,
-      [
-        w.admin.recipient,
-        w.recovery.recipient,
-        w.device,
-        attacker.recipient,
-      ],
+      [w.admin.recipient, w.recovery.recipient, w.device, attacker.recipient],
       attacker,
       "change",
       3,
     );
     w.setHeader(await encryptedHeader(w.key, takeover, did));
     await expect(unlockVault(w.port)).rejects.toThrow(UNTRUSTED_ACCESS);
-    for (const options of [{}, { confirmRecovery: true }, { sessionOnly: true }])
+    for (const options of [
+      {},
+      { confirmRecovery: true },
+      { sessionOnly: true },
+    ])
       await expect(
         unlockVault(w.port, { recovery: w.file, ...options }),
       ).rejects.toThrow(UNTRUSTED_ACCESS);
@@ -291,12 +286,7 @@ describe("security review regressions", () => {
       const planted = await signedVault(
         w.key,
         w.context,
-        [
-          w.admin.recipient,
-          w.recovery.recipient,
-          w.device,
-          attacker.recipient,
-        ],
+        [w.admin.recipient, w.recovery.recipient, w.device, attacker.recipient],
         attacker,
         "change",
         3,

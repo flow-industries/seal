@@ -17,12 +17,10 @@ const subpaths = [...modules(dist)].filter((path) => path !== "index");
 assert.ok(subpaths.length > 30, `only ${subpaths.length} modules built`);
 assert.ok(!subpaths.some((path) => path.endsWith(".test")), "tests shipped");
 
-// Flow ID's SDK publishes extensionless ESM imports, which Node can't load
-// unbundled, so the device entry is only checked bundled (`test:node`).
-const needsBundler = new Set(["device/client"]);
 for (const path of subpaths)
-  if (!needsBundler.has(path))
-    await import(`@flow-industries/seal/internal/${path}`);
+  await import(`@flow-industries/seal/internal/${path}`);
+const { createDeviceSeed } = await import("@flow-industries/seal");
+assert.equal(createDeviceSeed().length, 32);
 const { memoryStore } = await import("@flow-industries/seal/testing");
 const store = memoryStore();
 await store.write({ kept: true });
@@ -49,7 +47,7 @@ assert.equal(
   new TextDecoder().decode(await decrypt(envelope, key, context)),
   "sealed",
 );
-console.log(`loaded ${subpaths.length - needsBundler.size} modules from dist`);
+console.log(`loaded ${subpaths.length} modules from dist`);
 
 const [packed] = JSON.parse(
   execFileSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], {

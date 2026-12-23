@@ -34,6 +34,7 @@ import {
   authorizeDevice,
   type DeviceClientOptions,
   deviceVaultRpc,
+  interrupted,
   pollDeviceTokens,
   revokeOwnDevice,
   wait,
@@ -235,12 +236,19 @@ export interface DeviceVault {
   sync(): Promise<SyncReport>;
   /** `SYNC_LOCKED` means the device lost access and the keys are gone: open it again to learn why. */
   subscribe(listener: SyncListener): () => void;
-  /** The host's own words for the refusal the last sync met, when it gave any. */
+  /** The host's own words for the refusal the last save met, when it gave any. */
   refusalDetail(): string | undefined;
+  /** `SyncReport.unreadable` as of the last sync, this vault's own syncs included. */
+  unreadable(): number;
   subscribeChanges(listener: () => void): () => void;
   /** Hears about every write that left another admin's code unsigned, or its links stale. */
   subscribeTrustLoss(listener: (loss: TrustLoss) => void): () => void;
-  /** Edits a rotation left in the earlier epoch's local database; `download` is refused once `stop()` began, like every other operation. */
+  /**
+   * Edits a re-key left in an earlier epoch's local database. Every open
+   * reports them until `discard()`, so call it once their text is safe
+   * elsewhere, and saved. Both calls are refused once `stop()` began, like
+   * every other operation.
+   */
   stranded?: StrandedEdits;
   /**
    * Refuses new operations, lets those already running finish, then wipes
@@ -541,14 +549,14 @@ export async function linkDevice(
   try {
     for (;;) {
       if (elapsed() >= deadline) throw new Error(LINK_UNVERIFIED);
-      const record = await readRecord(rpc, signal);
-      if (!record) throw new VaultMissingError(false);
-      const checkpoint = await handedCheckpoint(
-        record,
-        seed,
-        credentials.did,
-        secret,
-      );
+      const record = await readRecord(rpc, signal).catch((error) => {
+        if (interrupted(error)) return undefined;
+        throw error;
+      });
+      if (record === null) throw new VaultMissingError(false);
+      const checkpoint =
+        record &&
+        (await handedCheckpoint(record, seed, credentials.did, secret));
       // A read held open past the deadline may carry a handoff it only now could seal.
       if (elapsed() >= deadline) throw new Error(LINK_UNVERIFIED);
       if (checkpoint) {
@@ -641,7 +649,11 @@ export async function openDeviceVault(
   if (!stranded) return vault;
   // The earlier epoch's database is opened on demand, so after `stop()` and `deleteDeviceStorage` a read would create it again.
   const download = () => tracked(() => stranded.download());
-  return { ...vault, stranded: { count: stranded.count, download } };
+  const discard = () => tracked(() => stranded.discard());
+  return {
+    ...vault,
+    stranded: { count: stranded.count, download, discard },
+  };
 }
 
 const baseOf = (
@@ -741,6 +753,7 @@ function sessionVault(
     sync: () => runtime.sync(),
     subscribe: (listener) => runtime.subscribe(listener),
     refusalDetail: () => runtime.refusalDetail(),
+    unreadable: () => runtime.unreadable(),
     subscribeChanges: (listener) => runtime.subscribeChanges(listener),
     subscribeTrustLoss: (listener) => runtime.subscribeTrustLoss(listener),
     stop() {

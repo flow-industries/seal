@@ -131,20 +131,20 @@ const held = {
 };
 
 test("a fresh browser runs only its own passkey's MDX under an admin a key holder planted", async () => {
-    const w = await world("planted");
-    const attacker = await planted(41);
-    await w.plant([w.admin.recipient, attacker.recipient], attacker, [
-      w.mine,
-      await w.evil(attacker.entry),
-    ]);
-    const origins = await w.unlock();
-    expect(origins.get("evil.mdx")).toEqual(held);
-    expect(origins.get("Mine.mdx")).toEqual({
-      runs: true,
-      author: "Signed by a passkey",
-    });
-    await w.forget();
+  const w = await world("planted");
+  const attacker = await planted(41);
+  await w.plant([w.admin.recipient, attacker.recipient], attacker, [
+    w.mine,
+    await w.evil(attacker.entry),
+  ]);
+  const origins = await w.unlock();
+  expect(origins.get("evil.mdx")).toEqual(held);
+  expect(origins.get("Mine.mdx")).toEqual({
+    runs: true,
+    author: "Signed by a passkey",
   });
+  await w.forget();
+});
 
 test("the planted admin still doesn't run once the browser has pinned it, or after it signs a change", async () => {
   const w = await world("pinned");

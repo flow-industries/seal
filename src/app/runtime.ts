@@ -111,7 +111,7 @@ export interface NoteRuntime {
   subscribeTrustLoss?(listener: (loss: TrustLoss) => void): () => void;
   subscribe?(listener: SyncListener): () => void;
   sync?(): Promise<SyncReport>;
-  /** The host's own words for the refusal the last sync met, when it gave any. */
+  /** The host's own words for the refusal the last save met, when it gave any. */
   refusalDetail?(): string | undefined;
   /** Who can open the vault, as this runtime last verified it; absent on a runtime that never syncs. */
   access?(): VaultAccessView;
@@ -368,10 +368,14 @@ export interface UnlockResult {
   /** Edits left in an earlier epoch's local database, sealed under a key this session doesn't hold. */
   stranded?: StrandedEdits;
 }
+/** Reported on every open until `discard`, however the opens before it ended. */
 export interface StrandedEdits {
-  count: number;
+  /** Null when the earlier database couldn't be read, so there may be some. */
+  count: number | null;
   /** The encrypted edits as JSON, to keep until they can be opened again. */
   download(): Promise<Blob>;
+  /** Deletes them for good. Call it only once the person kept them, or gave them up. */
+  discard(): Promise<void>;
 }
 
 /** An admin's change to who can open a vault. */

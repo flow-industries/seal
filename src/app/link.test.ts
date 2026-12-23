@@ -271,16 +271,13 @@ describe("linking a device", () => {
     expect(f.writes).toHaveLength(1);
     const { metadata } = await readVerifiedVaultRoot(f.key, did, f.header());
     expect(metadata.statement).toMatchObject({ kind: "change", sequence: 2 });
-    expect(
-      metadata.recipients.find((entry) => entry.id === recipient.id),
-    ).toEqual(recipient);
+    expect(metadata.recipients).toContainEqual(recipient);
     const pin = await handed(f, seed);
-    expect(pin).not.toBeNull();
+    if (!pin) throw new Error("Missing handoff");
     expect(f.checkpoint()).not.toEqual(before);
-    expect(pinnedVault(f).pinned).toEqual(pin?.pinned);
+    expect(pinnedVault(f).pinned).toEqual(pin.pinned);
     const { port, saved } = seedPort(f, recipient.id, pin);
     (await unlockVaultWithSeed(port, seed)).runtime.lock();
-    if (!pin) throw new Error("Missing handoff");
     const { runners, ...checkpoint } = pin;
     expect(saved()).toEqual(checkpoint);
     expect(runners).toEqual([
@@ -744,9 +741,9 @@ describe("attacks on linking", () => {
     const before = f.header();
     const g = grant();
     const unanswered = request(recipient, g, () => new Promise(() => {}));
-    await expect(
-      addVaultRecipient(f.port, unanswered, 20),
-    ).rejects.toThrow(CONFIRM_EXPIRED);
+    await expect(addVaultRecipient(f.port, unanswered, 20)).rejects.toThrow(
+      CONFIRM_EXPIRED,
+    );
     expect(g.calls.approved).toBe(0);
     expect(f.header()).toBe(before);
   });
@@ -760,10 +757,9 @@ describe("attacks on linking", () => {
         throw new Error("Storage unavailable");
       },
     };
-    const outcome = await addVaultRecipient(
-      port,
-      request(recipient, g)
-    ).catch((error: Error) => error);
+    const outcome = await addVaultRecipient(port, request(recipient, g)).catch(
+      (error: Error) => error,
+    );
     expect(outcome).toBeInstanceOf(LinkedWithCleanupError);
     expect(outcome).toMatchObject({ deviceId: DEVICE_ID });
     expect(g.calls).toMatchObject({ approved: 1, revokeAttempts: 0 });
@@ -774,8 +770,7 @@ describe("attacks on linking", () => {
     const { seed, recipient } = await device();
     await add(f, request(recipient));
     const linked = await readVerifiedVaultRoot(f.key, did, f.header());
-    if (!linked.metadata.link)
-      throw new Error("Expected a handoff");
+    if (!linked.metadata.link) throw new Error("Expected a handoff");
     const { link, ...stripped } = linked.metadata;
     expect(link.trust).toBe("handed");
     const rewrite = async (metadata: typeof linked.metadata) =>
@@ -995,15 +990,12 @@ describe("NOTE knows the user code but never the device's secret", () => {
       await linkCommitment("55555555", committed(swapped)),
     ])
       await expect(
-        addVaultRecipient(
-          port,
-          request(swapped, g, accept, { commitment })
-        ),
+        addVaultRecipient(port, request(swapped, g, accept, { commitment })),
       ).rejects.toThrow(LINK_SECRET_MISMATCH);
     await expect(
       addVaultRecipient(
         port,
-        request(recipient, g, accept, { secret: "7K3M9QXY" })
+        request(recipient, g, accept, { secret: "7K3M9QXY" }),
       ),
     ).rejects.toThrow(LINK_SECRET_MISMATCH);
     expect(calls.prompts).toBe(0);
@@ -1027,7 +1019,7 @@ describe("NOTE knows the user code but never the device's secret", () => {
           request(swapped, g, accept, {
             secret: typed,
             commitment: await commitmentToAnySecret(typed, committed(swapped)),
-          })
+          }),
         ),
       ).rejects.toThrow(LINK_SECRET_MISMATCH);
     }
@@ -1046,7 +1038,7 @@ describe("NOTE knows the user code but never the device's secret", () => {
     await expect(
       addVaultRecipient(
         port,
-        request(agent, g, accept, { commitment: asAgent })
+        request(agent, g, accept, { commitment: asAgent }),
       ),
     ).rejects.toThrow(LINK_SECRET_MISMATCH);
     // A device that committed to one label, enrolled under another.
@@ -1056,7 +1048,7 @@ describe("NOTE knows the user code but never the device's secret", () => {
         port,
         request({ ...agent, label: "Your MacBook" }, g, accept, {
           commitment: named,
-        })
+        }),
       ),
     ).rejects.toThrow(LINK_SECRET_MISMATCH);
     expect(calls.prompts).toBe(0);

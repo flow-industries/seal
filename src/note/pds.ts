@@ -5,7 +5,7 @@ import {
   storedVaultSchema,
   type VaultReader,
 } from "../sync/vault-transport.ts";
-import { type Answer, answered, parsed, send } from "./http.ts";
+import { type Answer, answered, parsed, send, within } from "./http.ts";
 import {
   NoteError,
   type NoteFetch,
@@ -102,10 +102,6 @@ export async function resolvePds(
 
 const READ_TIMEOUT_MS = 20_000;
 const DOWNLOAD_TIMEOUT_MS = 60_000;
-const within = (ms: number, signal?: AbortSignal) =>
-  signal
-    ? AbortSignal.any([signal, AbortSignal.timeout(ms)])
-    : AbortSignal.timeout(ms);
 const xrpcError = z.object({ error: z.string() });
 /**
  * Reads one account's vault straight from the server that hosts it, with no

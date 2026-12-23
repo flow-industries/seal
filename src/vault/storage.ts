@@ -103,6 +103,24 @@ const dexieDependencies = (storage?: VaultStorage) =>
     indexedDB: storage.indexedDB.factory,
     IDBKeyRange: storage.indexedDB.keyRange,
   };
+/** The epochs of `vault` with a database in `storage`, newest first. */
+async function storedEpochs(
+  owner: string,
+  vault: string,
+  storage?: VaultStorage,
+): Promise<number[]> {
+  const first = databaseName(owner, vault, 1);
+  return (await vaultDatabaseNames(storage))
+    .flatMap((name) => {
+      const epoch = name.startsWith(`${first}:`)
+        ? Number.parseInt(name.slice(first.length + 1), 10)
+        : 1;
+      return name === databaseName(owner, vault, epoch, storage?.namespace)
+        ? [epoch]
+        : [];
+    })
+    .sort((a, b) => b - a);
+}
 async function databaseExists(
   owner: string,
   vault: string,
@@ -142,13 +160,12 @@ export async function deleteVaultDatabase(
  * with pending edits is kept whole: they are sealed under a key this session
  * no longer holds, and clearing them would lose them.
  */
-export async function retireVaultDatabase(
+async function retireVaultDatabase(
   owner: string,
   vault: string,
   epoch: number,
   storage?: VaultStorage,
 ): Promise<number> {
-  if (!(await databaseExists(owner, vault, epoch, storage))) return 0;
   const database = new VaultDatabase(owner, vault, epoch, storage);
   try {
     return await database.transaction(
@@ -174,6 +191,34 @@ export async function retireVaultDatabase(
     database.close();
   }
 }
+/** Edits still waiting in an earlier epoch's database; `count` is null when they couldn't be counted. */
+export interface EpochEdits {
+  epoch: number;
+  count: number | null;
+}
+/**
+ * Retires every database of an epoch before `current`, and returns the newest
+ * one that still holds unsynced edits. It asks the databases themselves, not
+ * the last saved epoch, so an open that was interrupted after a re-key can't
+ * lose track of them; and one it can't read may hold edits, so it counts as
+ * holding some.
+ */
+export async function retireEarlierEpochs(
+  owner: string,
+  vault: string,
+  current: number,
+  storage?: VaultStorage,
+): Promise<EpochEdits | null> {
+  let left: EpochEdits | null = null;
+  for (const epoch of await storedEpochs(owner, vault, storage)) {
+    if (epoch >= current) continue;
+    const count = await retireVaultDatabase(owner, vault, epoch, storage).catch(
+      () => null,
+    );
+    if (count !== 0) left ??= { epoch, count };
+  }
+  return left;
+}
 /**
  * Deletes every epoch's database of `vault`, unsynced edits included, once a
  * start-over replaced it and no key that opens them exists any more.
@@ -182,17 +227,10 @@ export async function deleteVaultDatabases(
   owner: string,
   vault: string,
 ): Promise<void> {
-  const first = databaseName(owner, vault, 1);
-  const names = await Dexie.getDatabaseNames();
   await Promise.all(
-    names
-      .filter(
-        (name) =>
-          name === first ||
-          (name.startsWith(`${first}:`) &&
-            /^\d+$/u.test(name.slice(first.length + 1))),
-      )
-      .map((name) => Dexie.delete(name)),
+    (await storedEpochs(owner, vault)).map((epoch) =>
+      deleteVaultDatabase(databaseName(owner, vault, epoch)),
+    ),
   );
 }
 /** Local edits in one epoch's database that haven't reached the PDS yet. */

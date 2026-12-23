@@ -1468,11 +1468,11 @@ export class VaultSession {
   async listTrash(): Promise<NoteSummary[]> {
     return (await this.readMetadata()).trash;
   }
-  /** `endorsed`: as for `remove`. */
   /**
    * Brings a trashed note back under a new id, at the top of the notepad.
    * `inPlace` puts it back in the folder it was trashed from instead, while
    * that folder is still there and holds no other item of its name.
+   * `endorsed`: as for `remove`.
    */
   async restore(
     id: string,

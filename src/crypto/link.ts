@@ -63,41 +63,13 @@ export function codeSymbols(bytes: Uint8Array): string {
 }
 
 /**
- * Whether `code` can be a device secret or a pairing code: eight canonical
- * symbols that no user code types as. NOTE's server issues the user code,
- * so a code shaped like one is a code it may know, and could commit its own
- * keys to or grind a passkey toward.
+ * Whether `code` can be a device secret: eight canonical symbols that no
+ * user code types as. NOTE's server issues the user code, so a secret shaped
+ * like one is one it may know, and could commit its own keys to.
  */
 export const isLinkSecret = (code: string) =>
   LINK_SECRET.test(code) && !TYPED_USER_CODE.test(code);
 
-/**
- * The code a linking device shows and the approving browser makes the user
- * type. It commits to both public keys, so a key swapped between the device
- * and the browser shows a different code; its 40 bits make grinding a
- * matching key within the code's ten minutes costly. It is the first of the
- * digest's six 5-byte windows that `isLinkSecret` accepts, and the digest is
- * hashed again if none is, so it never reads as a user code and every
- * key pair still has one.
- */
-export async function pairingCode(
-  boxPublicKey: string,
-  signPublicKey: string,
-): Promise<string> {
-  await sodium.ready;
-  let digest = await sha256(
-    encoder.encode("flow-note/v3/pairing"),
-    decode(boxPublicKey),
-    decode(signPublicKey),
-  );
-  for (;;) {
-    for (let offset = 0; offset + 5 <= digest.length; offset += 5) {
-      const code = codeSymbols(digest.subarray(offset, offset + 5));
-      if (isLinkSecret(code)) return code;
-    }
-    digest = await sha256(digest);
-  }
-}
 /** A code as shown: `XXXX XXXX`, spaced rather than hyphenated so it never reads as a user code. */
 export const formatPairingCode = (code: string) =>
   code.replace(/^(.{4})(?=.)/, "$1 ");

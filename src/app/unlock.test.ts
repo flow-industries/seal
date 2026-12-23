@@ -9,6 +9,7 @@ import {
   signedVault,
 } from "../../tests/unlock-fixture.ts";
 import {
+  createAccess,
   createSeedRecipient,
   passkeyAdmin,
   UNTRUSTED_ACCESS,
@@ -235,7 +236,9 @@ describe("unlock", () => {
       { ...savedCheckpoint(f.state), vault: golden.vault },
     ]) {
       f.setCheckpoint(checkpoint);
-      await expect(unlockVault(f.port)).rejects.toBeInstanceOf(NotListedError);
+      await expect(unlockVault(f.port)).rejects.toThrow(
+        "Access context verification failed",
+      );
     }
     expect(f.counts().writes).toBe(0);
   });
@@ -284,10 +287,16 @@ describe("unlock", () => {
     const rotated = new Uint8Array(32).fill(12);
     const context = { ...contextOf(f.state), epoch: 2 };
     f.setHeader(
-      await record(
-        rotated,
-        await signedVault(rotated, context, [f.admin.recipient], f.admin),
-      ),
+      await record(rotated, {
+        ...f.state,
+        epoch: 2,
+        access: await createAccess(rotated, context, {
+          kind: "create",
+          sequence: 1,
+          recipients: [f.admin.recipient],
+          signer: f.admin,
+        }),
+      }),
     );
     await expect(unlockVault(f.port)).rejects.toThrow(UNTRUSTED_ACCESS);
     const change = await signedVault(
@@ -486,9 +495,7 @@ describe("starting over", () => {
     });
     (await unlockVault(f.port)).runtime.lock();
     f.setCheckpoint(null);
-    (
-      await unlockVault(f.port, { recovery, sessionOnly: true })
-    ).runtime.lock();
+    (await unlockVault(f.port, { recovery, sessionOnly: true })).runtime.lock();
     await expect(metadataOf(f.key, f.header())).rejects.toThrow();
   });
   test("deletes nothing when the record moved, when this passkey opens it, or when it was an admin here", async () => {

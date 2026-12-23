@@ -20,6 +20,25 @@ function throwIfCancelled(signal: AbortSignal | null | undefined) {
   )
     throw signal.reason;
 }
+/** `signal`, cut off after `ms`. */
+export const within = (ms: number, signal?: AbortSignal) =>
+  signal
+    ? AbortSignal.any([signal, AbortSignal.timeout(ms)])
+    : AbortSignal.timeout(ms);
+/** `work`, given up as soon as `signal` aborts, for a host whose HTTP client can't be cancelled. */
+function unlessAborted<T>(
+  work: Promise<T>,
+  signal: AbortSignal | null | undefined,
+): Promise<T> {
+  if (!signal) return work;
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    work
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener("abort", abort));
+  });
+}
 /** Reads the whole answer, so a connection that drops before its last byte fails here too. */
 export async function send(
   fetcher: NoteFetch,
@@ -29,8 +48,9 @@ export async function send(
   throwIfCancelled(init.signal);
   let response: Response | undefined;
   try {
-    response = await fetcher(url, init);
-    return { response, bytes: new Uint8Array(await response.arrayBuffer()) };
+    response = await unlessAborted(fetcher(url, init), init.signal);
+    const body = await unlessAborted(response.arrayBuffer(), init.signal);
+    return { response, bytes: new Uint8Array(body) };
   } catch {
     throwIfCancelled(init.signal);
     // An error status still says what went wrong when its body is cut off.

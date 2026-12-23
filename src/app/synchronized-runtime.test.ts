@@ -752,7 +752,9 @@ for (const [reason, refusal] of [
       expect(await next()).toBe(SYNCED);
       expect(await session.database.outbox.count()).toBe(0);
       await runtime.save({ ...note, source: "after the refusal cleared" });
-      expect(await tickAt(now + SYNC_INTERVAL_MS + SAVE_INTERVAL_MS)).toBe(SYNCED);
+      expect(await tickAt(now + SYNC_INTERVAL_MS + SAVE_INTERVAL_MS)).toBe(
+        SYNCED,
+      );
       expect(uploads).toBe(before + 3);
     } finally {
       setSystemTime();
@@ -808,6 +810,64 @@ for (const [reason, status] of [
       await session.database.delete();
     }
   });
+
+test("once NOTE may not save, the status and the host's words stay until a save reaches it again", async () => {
+  const key = await createVaultKey();
+  const session = createSession({
+    owner: "did:plc:reconnect-lasting",
+    vault: crypto.randomUUID(),
+    key,
+  });
+  let read: SyncFailure | null = null;
+  let write: SyncFailure | null = new SyncFailure("reconnect", "Refused", {
+    detail: "Sign in again",
+  });
+  const transport: VaultSnapshotTransport = {
+    version: 2,
+    async readSnapshot() {
+      if (read) throw read;
+      return null;
+    },
+    async writeSnapshot() {
+      if (write) throw write;
+      return { cid: "cid-1" };
+    },
+  };
+  const start = Date.now();
+  const { runtime, watch, tickAt } = automaticSyncs(() =>
+    synchronizedRuntime(session, async () => transport),
+  );
+  try {
+    await runtime.sync?.();
+    await watch();
+    await runtime.save({
+      id: crypto.randomUUID(),
+      path: "waiting.md",
+      kind: "md",
+      source: "waiting for a sign-in",
+    });
+    const asks = async (at: number) => {
+      expect(await tickAt(start + at)).toBe(SYNC_RECONNECT_REQUIRED);
+      expect(runtime.refusalDetail?.()).toBe("Sign in again");
+    };
+    await asks(0);
+    await asks(SYNC_INTERVAL_MS);
+    read = new SyncFailure("connection", "Dropped");
+    await asks(2 * SYNC_INTERVAL_MS);
+    read = null;
+    write = new SyncFailure("connection", "Dropped");
+    await asks(4 * SYNC_INTERVAL_MS);
+    await asks(5 * SYNC_INTERVAL_MS);
+    write = null;
+    expect(await tickAt(start + 8 * SYNC_INTERVAL_MS)).toBe(SYNCED);
+    expect(runtime.refusalDetail?.()).toBeUndefined();
+  } finally {
+    setSystemTime();
+    runtime.lock();
+    key.fill(0);
+    await session.database.delete();
+  }
+});
 
 test.each([
   [undefined, 5_000],

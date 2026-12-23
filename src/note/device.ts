@@ -1,6 +1,6 @@
 import type { z } from "zod";
 import type { VaultTransportRpc } from "../sync/vault-transport.ts";
-import { type Answer, answered, refusal, send } from "./http.ts";
+import { type Answer, answered, refusal, send, within } from "./http.ts";
 import { type PdsOptions, publicVault } from "./pds.ts";
 import {
   type DeviceAuthorization,
@@ -17,6 +17,8 @@ import { defaultFetch, type NoteRequest, vaultWriter } from "./vault.ts";
 /** A minute early, so no request leaves with a token that lapses on the way. */
 const REFRESH_MARGIN_MS = 60_000;
 const SLOW_DOWN_STEP_MS = 5000;
+/** Well inside the minute in which the server still answers a refresh whose first answer was lost. */
+const GRANT_TIMEOUT_MS = 20_000;
 
 export interface DeviceClientOptions extends PdsOptions {
   /** NOTE's origin, already checked. */
@@ -34,7 +36,7 @@ async function grant<T>(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
     credentials: "omit",
-    signal,
+    signal: within(GRANT_TIMEOUT_MS, signal),
   });
   if (!answer.response.ok) throw refusal(answer);
   return answered(answer, schema);
@@ -70,7 +72,15 @@ export const authorizeDevice = (
 ): Promise<DeviceAuthorization> =>
   grant(options, "authorize", request, deviceAuthorizationSchema, signal);
 
-/** Polls at the server's pace until the person approves; `EXPIRED_TOKEN` once the code lapses. */
+/** A request that got no verdict: the connection dropped, or a server was briefly down or overloaded. */
+export const interrupted = (
+  // biome-ignore lint/plugin: Caught failures are classified here by status.
+  error: unknown,
+): error is NoteError =>
+  error instanceof NoteError &&
+  (error.status === 0 || error.status === 429 || error.status >= 500);
+
+/** Polls at the server's pace until the person approves, through interruptions; `EXPIRED_TOKEN` once the code lapses. */
 export async function pollDeviceTokens(
   options: DeviceClientOptions,
   authorization: Pick<
@@ -81,8 +91,9 @@ export async function pollDeviceTokens(
 ): Promise<DeviceCredentials> {
   const deadline = Date.now() + authorization.expiresIn * 1000;
   let interval = authorization.interval * 1000;
+  let pause = interval;
   for (;;) {
-    await wait(interval, signal);
+    await wait(pause, signal);
     try {
       return credentialsOf(
         await grant(
@@ -96,8 +107,10 @@ export async function pollDeviceTokens(
     } catch (error) {
       if (!(error instanceof NoteError)) throw error;
       if (error.code === "SLOW_DOWN") interval += SLOW_DOWN_STEP_MS;
-      else if (error.code !== "AUTHORIZATION_PENDING") throw error;
-      if (Date.now() + interval >= deadline)
+      else if (error.code !== "AUTHORIZATION_PENDING" && !interrupted(error))
+        throw error;
+      pause = Math.max(interval, (error.retryAfter ?? 0) * 1000);
+      if (Date.now() + pause >= deadline)
         throw new NoteError("EXPIRED_TOKEN", 400);
     }
   }

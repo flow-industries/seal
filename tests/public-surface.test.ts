@@ -1,10 +1,9 @@
 // biome-ignore-all lint/plugin: Adversarial public-surface qualification must inspect arbitrary encodings and deliberately mutate invalid fixtures.
 import { describe, expect, test } from "bun:test";
-import { CHUNK_BYTES, encryptContainer } from "../src/crypto/container.ts";
-import {
-  createAccessHeader,
-  createAccessRecipient,
-} from "../src/crypto/slots.ts";
+import { passkeyAdmin } from "../src/crypto/access.ts";
+import { CHUNK_BYTES } from "../src/crypto/container.ts";
+import { blobCid } from "../src/note/vault.ts";
+import { sealedContainer } from "./container-fixture.ts";
 import {
   assertFreshPublication,
   assertJournalPublication,
@@ -13,6 +12,7 @@ import {
   inspectVaultRecord,
   type PublicSnapshot,
 } from "./public-surface-model.ts";
+import { signedVault } from "./unlock-fixture.ts";
 
 const did = "did:plc:publicsurfacequalification";
 const key = crypto.getRandomValues(new Uint8Array(32));
@@ -20,19 +20,23 @@ async function fixture(
   noteCount: number,
   passkeys: number,
 ): Promise<PublicSnapshot> {
-  const recipients = await Promise.all(
+  const admins = await Promise.all(
     Array.from({ length: passkeys }, (_, index) =>
-      createAccessRecipient(
+      passkeyAdmin(
         crypto.getRandomValues(new Uint8Array(32)),
         `credential-${index}`,
         did,
       ),
     ),
   );
-  const header = await createAccessHeader(
+  const [signer] = admins;
+  if (!signer) throw new Error("A vault needs a passkey");
+  const context = { did, vault: crypto.randomUUID(), epoch: 1 };
+  const { access } = await signedVault(
     key,
-    recipients.map((recipient) => recipient.publicKey),
-    did,
+    context,
+    admins.map(({ recipient }) => recipient),
+    signer,
   );
   const bytes = new TextEncoder().encode(
     JSON.stringify(
@@ -43,22 +47,19 @@ async function fixture(
       })),
     ),
   );
-  const sealed = await encryptContainer(
+  const sealed = await sealedContainer(
     key,
-    { did, vault: "qualification", epoch: 1 },
+    context,
     bytes,
+    access.metadata,
+    noteCount,
   );
-  const cids = await Promise.all(
-    sealed.chunks.map(
-      async (chunk) =>
-        `b${Buffer.from(await crypto.subtle.digest("SHA-256", new Uint8Array(chunk))).toString("hex")}`,
-    ),
-  );
+  const cids = [await blobCid(sealed.chunk)];
   return {
     record: {
       $type: "industries.flow.note.vault",
       version: 2,
-      ...header,
+      ...access.header,
       root: sealed.root,
       blobs: cids.map((cid) => ({
         $type: "blob",
@@ -76,7 +77,7 @@ async function fixture(
   };
 }
 
-describe("v2 public observation regression checks", () => {
+describe("public observation regression checks", () => {
   test("one and 100 notes with one and three credentials share the same public shape", async () => {
     const a = await fixture(1, 1);
     const b = await fixture(100, 3);

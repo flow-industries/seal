@@ -2,7 +2,7 @@
 
 The end-to-end encrypted vault core behind [NOTE](https://note.flow.talk): the encrypted container and journal format, access slots and signed access statements, pins and their provenance, the vault session and its carry rules, the sync transport, and the device client that links a plugin or an agent to a vault.
 
-Notes, paths and attachments are encrypted on the device. The vault lives as encrypted records and blobs on the account's PDS, reached through [Flow ID](https://id.flow.industries). This package holds no UI, editor or renderer: an app supplies those.
+Notes, paths and attachments are encrypted on the device. The vault lives as one encrypted record and its files on the server that hosts the person's AT Protocol account (their PDS). Every client reads it straight from there, with no credentials, since only ciphertext is public; NOTE's server makes the writes for the account. This package holds no UI, editor or renderer: an app supplies those.
 
 ## Link a device
 
@@ -10,7 +10,7 @@ Notes, paths and attachments are encrypted on the device. The vault lives as enc
 bun add @flow-industries/seal
 ```
 
-A device links once through a browser, where the person approves it with a passkey that already opens the vault. After that it opens the vault with its own seed and syncs over Flow ID's device token, without a passkey.
+A device links once through a browser, where the person approves it with a passkey that already opens the vault. After that it opens the vault with its own seed and saves with a device token NOTE issued, without a passkey.
 
 ```ts
 import {
@@ -21,8 +21,7 @@ import {
 
 const seed = createDeviceSeed(); // keep it in the OS keychain, never in the vault folder
 const options = {
-  host: "https://id.flow.industries",
-  credentials, // a NoteDeviceCredentialStore: Flow ID's device tokens, kept like the seed
+  credentials, // a DeviceCredentialStore: NOTE's device tokens, kept like the seed
   checkpoints, // where the device keeps the pin it accepted
 };
 
@@ -30,7 +29,7 @@ await linkDevice(seed, {
   ...options,
   label: "Laptop",
   onPrompt({ linkPage, userCode, pairingCode }) {
-    // Open or show linkPage, built here from NOTE's origin and the user code. The person types pairingCode there.
+    // Open or show linkPage, built here from the host and the user code. The person types pairingCode there.
   },
 });
 
@@ -44,9 +43,18 @@ if (note) {
 await vault.stop();
 ```
 
-`sync()` resolves once every save that resolved before the call is on the PDS: when a sync is already running, it waits for one more run after it. If anything stays queued, for example because the PDS refused the run (offline, quota, rate limit), the status listener hears something other than `SYNCED`. It resolves with `{ read }`, which says whether that sync read the vault from the PDS and applied it. Until one has, `read()` shows only what this device holds locally, which a fresh or offline device may not have filled yet, so don't plan moves or deletions against it.
+`host` in the options names a NOTE server other than `https://note.flow.talk`. `fetch` hands the device your own HTTP client; it has to reach NOTE, `https://plc.directory` and whichever server hosts the account.
 
-The device also syncs on its own, every 30 seconds. When the connection to Flow ID fails (no complete answer comes back, or Flow ID stops receiving an upload), the status is `SYNC_CONNECTION_FAILED` and the next sync runs on that cadence; a write cut off this way may still have landed, and the next sync reads what did. When Flow ID has too many uploads in flight, the status is `SYNC_BUSY` and one more sync follows after the `Retry-After` it sent, held to 1–60 seconds (5 when it sent none); automatic syncs wait for it, and `sync()` goes at once. Neither starts the quota and rate-limit backoff. A device call that throws, such as `openDeviceVault` when the connection fails, throws Flow ID's code; `transientFailure(error)` reads it as a `TransientFailure`, `"connection"` or `"busy"`, or undefined for anything else, so you can word those two without showing the code.
+`sync()` resolves once every save that resolved before the call is on the PDS: when a sync is already running, it waits for one more run after it. If anything stays queued, for example because the PDS refused the run (offline, quota, rate limit), the status listener hears something other than `SYNCED`. It resolves with `{ read, unreadable }`: `read` says whether that sync read the vault from the PDS and applied it, and `unreadable` counts items the vault holds that this device can't read, such as a newer client's. Those are missing from `read()` but weren't deleted. Until one has, `read()` shows only what this device holds locally, which a fresh or offline device may not have filled yet, so don't plan moves or deletions against it.
+
+The device also looks for changes on its own every 30 seconds, and saves its edits at most every 90 seconds, because a PDS counts uploads per day across every app that uses it. `sync()` always saves at once; call it after an edit that shouldn't wait.
+
+- `SYNC_CONNECTION_FAILED`: the PDS or NOTE couldn't be reached, or answered with an outage. The next attempt follows on the same cadence, or after the wait the server named. A write cut off this way may still have landed, and the next sync reads what did.
+- `SYNC_BUSY`: NOTE has too many uploads in flight. One more sync follows after its `Retry-After`, held to 1–60 seconds (5 when it sent none); automatic syncs wait for it, and `sync()` goes at once.
+- `SYNC_RECONNECT_REQUIRED`: NOTE may no longer save for this account. The device keeps reading, and its edits stay local until the person signs in to NOTE again.
+- `SYNC_QUOTA_REACHED`, `SYNC_RATE_LIMITED`, `SYNC_TOO_LARGE` and `SYNC_HOST_SIZE`: the save was refused, and automatic syncs back off, from one minute up to thirty. `parseSyncBackoff` reads the refusal and when it is tried again, and `refusalDetail()` gives the PDS's own words when it sent any.
+
+A device call that throws, such as `openDeviceVault` when the connection fails, throws a `NoteError` with the server's code. `transientFailure(error)` reads it as a `TransientFailure`, `"connection"` or `"busy"`, or undefined for anything else, so you can word those two without showing the code. What a person has to act on is an `UnlockError` with a message written for them: `VaultMissingError` when the PDS says there is no vault, `AccessRemovedError` when the device was removed, `RelinkRequiredError` when it must be linked again.
 
 `saveNote` resolves with the revision the saved content now has; pass it to the next save as `revision` and `digest`. A save on a revision the device can't place throws `NoteChangedError`: read the note again and reapply the edit. Moving an older view the person didn't edit only renames the note and keeps the newer text.
 
@@ -56,17 +64,16 @@ Attachments follow the same rules. `listAttachments()` lists them without their 
 
 The device client hands out only the session's own operations: read, save, rename, trash, merge or extract, and sync. It never exposes raw entries, keys or a signer. It signs only what the device itself wrote: moving, trashing or merging another admin's code writes it unsigned and reports a `TrustLoss`.
 
-Each seed keeps its own local database, named after its recipient id, so two linked devices on one origin, such as two vaults in one desktop app, never share an outbox. Passkey and recovery sessions keep their `flow-note:<did>:<vault>` names. When a device is unlinked, `await vault.stop()` and then `deleteDeviceStorage(seed)`: `stop()` resolves only once no write is in flight and sync has stopped, so nothing races the deletion; edits not yet synced go with it, and no other seed's or passkey's database is touched. To keep the databases in an IndexedDB of your own, pass `indexedDB: { factory, keyRange }` in the device options and to `deleteDeviceStorage`.
+Each seed keeps its own local database, named after its recipient id, so two linked devices on one origin, such as two vaults in one desktop app, never share an outbox. Passkey and recovery sessions keep their `flow-note:<did>:<vault>` names. To unlink a device from its own side, call `unlinkDevice(options)`: its tokens stop at once, and it stays in the vault's access list until the person removes it in NOTE. When a device is unlinked, `await vault.stop()` and then `deleteDeviceStorage(seed)`: `stop()` resolves only once no write is in flight and sync has stopped, so nothing races the deletion; edits not yet synced go with it, and no other seed's or passkey's database is touched. To keep the databases in an IndexedDB of your own, pass `indexedDB: { factory, keyRange }` in the device options and to `deleteDeviceStorage`.
 
 ### Test without a server
 
-`@flow-industries/seal/testing` runs a whole link in memory: `fakeFlowId()` is Flow ID and the PDS, `adminBrowser(flowId)` is a passkey's browser with a new vault, `approveLink(admin, prompt)` approves a device as the link page does, `openAdminVault(admin)` opens the passkey's own notepad to write and read notes, `dropDevices(admin)` re-signs access without any device, and `memoryStore()` stands in for the keychain. Pass `TEST_HOST` as the host and `flowId.fetch` as `fetch`; `flowId.violations` lists any rule a device broke, and `flowId.revokeAll()` revokes every device's tokens. The kit's own types (`FakeFlowId`, `AdminBrowser`, `AdminNotepad`, `AdminNote`, `MemoryStore`) are its whole surface and follow semver. It uses synthetic keys and is never part of the device entry.
+`@flow-industries/seal/testing` runs a whole link in memory: `fakeNote()` is NOTE's server and the PDS behind one `fetch`, `adminBrowser(note)` is a passkey's browser with a new vault, `approveLink(admin, prompt)` approves a device as the link page does, `openAdminVault(admin)` opens the passkey's own notepad to write and read notes, `dropDevices(admin)` re-signs access without any device, and `memoryStore()` stands in for the keychain. Pass `TEST_HOST` as the host and `note.fetch` as `fetch`; `note.violations` lists any rule a device broke, `note.revokeAll()` revokes every device's tokens, and `note.setConnected(false)` withdraws NOTE's permission to save. The kit's own types (`FakeNote`, `AdminBrowser`, `AdminNotepad`, `AdminNote`, `MemoryStore`) are its whole surface and follow semver. It uses synthetic keys and is never part of the device entry.
 
 ### Runtime requirements
 
 - **IndexedDB.** The local database is IndexedDB through Dexie, which reads the global `indexedDB` once, when it is imported. Under Node, load `fake-indexeddb/auto` before this package: make it the first import of the entry you bundle. Or hand the device an IndexedDB of its own with `indexedDB: { factory, keyRange }` in its options.
 - **`fake-indexeddb` is memory only.** Edits not yet synced die with the process. Before exiting, `await vault.sync()` after your last save, check that the last status you heard is `SYNCED`, then `await vault.stop()`. `stop()` never uploads by itself, since it is also how an unlinked device shuts down and must work offline. Electron and browsers keep a real IndexedDB on disk.
-- **A bundler for the device entry.** Flow ID's SDK publishes ESM that plain Node can't load, so bundle the device client with Bun or esbuild. With esbuild, mark `mppx` and `mppx/*` external: the SDK's `viem` peer imports it dynamically, and none of it reaches the bundle. Every other module loads under plain Node.
 - **Bundle size.** The device entry bundles to about 1.6 MB for Node, with no editor, renderer or UI code (`bun run size`).
 
 ## Modules
@@ -76,11 +83,12 @@ Only two entry points are supported, and only they follow semver: the root, `@fl
 | Subpath | Holds |
 | --- | --- |
 | `crypto/index`, `crypto/container` | item envelopes, recovery files, the padded container and its journal |
-| `crypto/access-v2`, `crypto/access-v3` | access slots, recipients, signed access statements and pins |
-| `crypto/authorship`, `crypto/link`, `crypto/passkey-proof` | entry signatures and run policy, device linking, passkey enrollment proofs |
-| `sync/*` | snapshots and journals, the PDS transport, the sync engine, re-keying |
+| `crypto/slots`, `crypto/access` | access slots, recipients, signed access statements and pins |
+| `crypto/authorship`, `crypto/link` | entry signatures and run policy, device linking |
+| `note/*` | NOTE's server as a browser and a device use it, and public reads from the PDS |
+| `sync/*` | snapshots and journals, the vault transport, the sync engine, re-keying |
 | `vault/*` | the local database, the vault session and its carry rules, links and paths |
-| `app/*` | unlock (passkey, recovery and seed), runtimes, Flow ID device and passkey lists |
+| `app/*` | unlock (passkey, recovery and seed), runtimes, recipient names |
 | `links/*`, `writing/*`, `markdown/*` | link rewriting on rename, metadata and tags, merge and extract, the note dialect |
 
 For example, `import { createSession } from "@flow-industries/seal/internal/vault/session"`. A session's host lends it a preview planner and a search index through `SessionServices`; without them `assetsForNote` and `search` refuse.
@@ -90,9 +98,10 @@ For example, `import { createSession } from "@flow-industries/seal/internal/vaul
 - **Encryption.** Each item is sealed under the vault key with XChaCha20-Poly1305, bound to its account, vault, epoch, id and revision. The container encrypts each publication with AES-256-GCM in whole 4 MiB chunks, so a PDS reader sees when the vault changed and its size class, not its contents.
 - **Access.** The vault key sits in fixed access slots sealed to each recipient: a passkey (through its PRF), a linked device or agent seed, or a recovery file. Only an admin, a passkey or the recovery file, can sign a statement that changes who has access.
 - **Pins.** Every client pins the admin set it last accepted and refuses any statement that set didn't sign. A linked device never trusts on first use: it starts from the pin its approving admin sealed to it, under a key derived from the pairing code.
-- **Linking.** The device sends Flow ID only its public keys, an Argon2id commitment to a fresh pairing code of eight Crockford base32 characters (shown as `XXXX XXXX`, and never one a Flow ID user code types as, since Flow ID issues those), and a signature proving it holds its key. Flow ID never sees the code. The device refuses a link that takes longer than ten minutes on its own clock, and builds NOTE's link page itself from the user code rather than open an address Flow ID chose. A passkey's pairing code is likewise never shaped like a user code.
+- **Linking.** The device sends NOTE's server only its public keys, an Argon2id commitment to a fresh pairing code of eight Crockford base32 characters (shown as `XXXX XXXX`, and never one a user code types as, since the server issues those), and a signature proving it holds its key. The server never sees the code. The device refuses a link that takes longer than ten minutes on its own clock, and builds the link page itself from the user code rather than open an address the server chose.
+- **NOTE's server.** It never receives a key, a seed or plaintext. It refuses a device's write that changes an access slot, and nothing it signs or issues is ever key material.
 - **Authorship.** Every revision is signed by whoever wrote it. Code in a note runs only when an admin the session trusts signed its exact revision. A write never signs code it didn't type: moving, trashing or merging another admin's code writes it unsigned and reports a `TrustLoss`.
-- **Custody.** A device seed and its Flow ID tokens are bearer secrets. Keep them outside the vault folder, in the OS keychain or Electron `safeStorage`.
+- **Custody.** A device seed and its device tokens are bearer secrets. Keep them outside the vault folder, in the OS keychain or Electron `safeStorage`.
 - **Limit.** Authenticated encryption proves integrity, not freshness. A fresh device can't tell a replay of an older authenticated state within the same epoch.
 
 ## Frozen formats
@@ -104,9 +113,9 @@ Production vaults depend on these bytes, so they never change in place:
 - every `flow-note/…` domain-separation string, salt derivation and signing message;
 - recipient-id derivation and the number of access slots.
 
-A new format gets a new version, and its reader ships before any writer. `tests/note-written-vault.test.ts` opens a vault written by NOTE's own code before this package existed, and the container and unlock tests carry further golden vectors. A change that breaks any of them is a format change, never a test to update.
+A new format gets a new version, and its reader ships before any writer. `tests/note-written-vault.test.ts` opens a vault written by NOTE's own code before this package existed, and the container tests carry further golden vectors. A change that breaks any of them is a format change, never a test to update.
 
-The link code (the device secret and the passkey pairing code, with their goldens in the same files) is not a vault format: no vault stores it, and a handoff sealed under it is read only within its link's ten-minute window. Its format may change only in a new minor version that says so, as 0.2.0 did when it went from twelve digits to eight symbols, and 0.3.0 when it kept passkey pairing codes out of a user code's shape and replaced `LinkPrompt.verificationUri` with `linkPage`, which the device builds itself. Outside such a version, a broken link-code golden means the change is wrong, like any other.
+The link code (the device secret, with its goldens in the same files) is not a vault format: no vault stores it, and a handoff sealed under it is read only within its link's ten-minute window. Its format may change only in a new minor version that says so, as 0.2.0 did when it went from twelve digits to eight symbols, and 0.3.0 when it replaced `LinkPrompt.verificationUri` with `linkPage`, which the device builds itself. Outside such a version, a broken link-code golden means the change is wrong, like any other.
 
 ## Development
 

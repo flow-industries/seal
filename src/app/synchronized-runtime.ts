@@ -102,7 +102,11 @@ export function synchronizedRuntime(
   let followUp: Promise<SyncReport> | null = null;
   let lastStatus: SyncStatus | undefined;
   let saveDueAt = 0;
-  /** What stopped the last save, so the syncs that only read until the next one don't hide it. */
+  /**
+   * What stopped the last save, so the syncs that only read until the next
+   * one don't hide it. A missing permission outlasts saves that got no
+   * verdict too: only the host taking or refusing one says it changed.
+   */
   let saveBlocked: SyncResult["blocked"];
   let refusalDetail: string | undefined;
   let busyRetry: ReturnType<typeof setTimeout> | undefined;
@@ -140,7 +144,13 @@ export function synchronizedRuntime(
     else if (result.uploaded) saveDueAt = Date.now() + SAVE_INTERVAL_MS;
     const report = reportOf(result.read);
     if (stopped) return report;
-    if (save) saveBlocked = result.blocked;
+    const verdict = !["connection", "offline", "busy"].includes(
+      result.blocked ?? "",
+    );
+    if (save && (verdict || saveBlocked !== "reconnect")) {
+      saveBlocked = result.blocked;
+      refusalDetail = result.detail;
+    }
     if (result.blocked === "busy") {
       busyRetry = setTimeout(() => {
         busyRetry = undefined;
@@ -149,7 +159,6 @@ export function synchronizedRuntime(
       publish(SYNC_BUSY);
       return report;
     }
-    refusalDetail = result.detail;
     const refusal = refusals.get(result.blocked);
     if (refusal) {
       const step = backoff
@@ -170,9 +179,10 @@ export function synchronizedRuntime(
     }
     if (!result.blocked && save) backoff = null;
     const pending = await session.database.outbox.count();
+    const waiting = pending ? saveBlocked : undefined;
     publish(
       syncStatus(
-        result.blocked ?? (pending ? saveBlocked : undefined),
+        waiting === "reconnect" ? waiting : (result.blocked ?? waiting),
         pending,
       ),
     );
@@ -186,7 +196,7 @@ export function synchronizedRuntime(
     running = coordinate(save)
       .catch(async (error) => {
         if (error instanceof VaultAccessError) await lockOut();
-        else publish(SYNC_PENDING);
+        else if (lastStatus !== SYNC_RECONNECT_REQUIRED) publish(SYNC_PENDING);
         return reportOf(false);
       })
       .finally(() => {

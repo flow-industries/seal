@@ -48,7 +48,9 @@ import {
 } from "../sync/vault-transport.ts";
 import { createSession, type SessionServices } from "../vault/session.ts";
 import {
-  retireVaultDatabase,
+  databaseName,
+  deleteVaultDatabase,
+  retireEarlierEpochs,
   strandedEdits,
   type VaultStorage,
 } from "../vault/storage.ts";
@@ -1026,8 +1028,8 @@ export async function readRemoteHeader(
  * Pins `state` and opens its epoch's local database. The session copies
  * `signer`'s key and wipes it on lock, so it signs what it writes without the
  * key being stored. `runners` is decided by the caller, which knows whether
- * the device's pin was trusted on first use. After a re-key the last epoch's
- * database is retired, and `entries` (the snapshot the caller just wrote)
+ * the device's pin was trusted on first use. Earlier epochs' databases are
+ * retired, and `entries` (the snapshot the caller just wrote after a re-key)
  * seed the new one so the notepad isn't empty until the first sync.
  */
 export async function openSession<Identity>(
@@ -1038,31 +1040,26 @@ export async function openSession<Identity>(
   guard: () => void,
   signer: EntrySigner,
   runners: RunPolicy,
-  last: Checkpoint | null,
   entries: readonly SnapshotEntry[] = [],
 ): Promise<UnlockResult> {
   await port.saveCheckpoint(savedCheckpoint(state));
   guard();
-  let stranded: UnlockResult["stranded"];
-  if (last?.vault === state.vault && last.epoch < state.epoch) {
-    const { epoch } = last;
-    const count = await retireVaultDatabase(
-      did,
-      state.vault,
-      epoch,
-      port.storage,
-    ).catch(() => 0);
-    if (count)
-      stranded = {
-        count,
-        download: () => strandedEdits(did, state.vault, epoch, port.storage),
-      };
-  }
+  const { vault } = state;
+  const left = await retireEarlierEpochs(did, vault, state.epoch, port.storage);
+  const stranded = left && {
+    count: left.count,
+    download: () => strandedEdits(did, vault, left.epoch, port.storage),
+    discard: () =>
+      deleteVaultDatabase(
+        databaseName(did, vault, left.epoch, port.storage?.namespace),
+        port.storage,
+      ),
+  };
   const session = createSession({
     ...port.services,
     storage: port.storage,
     owner: did,
-    vault: state.vault,
+    vault,
     key,
     epoch: state.epoch,
     authorship: { signer, access: state.access.metadata, runners },
@@ -1141,7 +1138,6 @@ async function startOver(
       did,
       { key, state, entries: [] },
       { credentialId, admin },
-      null,
       guard,
     );
   } catch (error) {
@@ -1159,7 +1155,6 @@ function openAsPasskey(
   did: string,
   { key, state, entries }: OpenedVault,
   { credentialId, admin }: { credentialId: string; admin: AccessSigner },
-  checkpoint: CheckpointPolicy | null,
   guard: () => void,
 ): Promise<UnlockResult> {
   const { recipient, privateKey } = admin;
@@ -1172,7 +1167,6 @@ function openAsPasskey(
     guard,
     endorser,
     [endorser],
-    lastCheckpoint(checkpoint),
     entries,
   );
 }
@@ -1198,16 +1192,9 @@ async function openWithFile(
   );
   try {
     const endorser = signerOf(signer.recipient, signer.privateKey);
-    return await openSession(
-      port,
-      did,
-      key,
-      verified,
-      guard,
+    return await openSession(port, did, key, verified, guard, endorser, [
       endorser,
-      [endorser],
-      lastCheckpoint(checkpoint),
-    );
+    ]);
   } finally {
     key.fill(0);
     signer.privateKey.fill(0);
@@ -1332,7 +1319,7 @@ export async function unlockVault(
         guard,
       );
     }
-    return await openAsPasskey(port, did, opened, answer, checkpoint, guard);
+    return await openAsPasskey(port, did, opened, answer, guard);
   } finally {
     opened?.key.fill(0);
     answer?.prf.fill(0);
@@ -1355,8 +1342,8 @@ async function seedVault(port: SeedUnlockPort, seed: Uint8Array) {
   const checkpoint = await port.checkpoint();
   guard();
   if (!remote) throw new VaultMissingError(!!checkpoint);
-  const last = lastCheckpoint(checkpoint);
-  if (!last) throw new Error("Vault access isn't pinned on this device");
+  if (!lastCheckpoint(checkpoint))
+    throw new Error("Vault access isn't pinned on this device");
   // Only the id and box key locate this holder's slot, so any seed kind yields the same reference.
   const own = await createSeedRecipient(seed, "device");
   if (own.id !== recipientId) throw new Error("Vault recipient changed");
@@ -1384,7 +1371,7 @@ async function seedVault(port: SeedUnlockPort, seed: Uint8Array) {
         : error;
     });
     guard();
-    return { did, guard, key, state, own, last };
+    return { did, guard, key, state, own };
   } catch (error) {
     key.fill(0);
     throw error;
@@ -1416,7 +1403,6 @@ export async function unlockVaultWithSeed(
       opened.guard,
       signerOf(opened.own, signingKey),
       port.runners ?? [],
-      opened.last,
     );
   } finally {
     key?.fill(0);

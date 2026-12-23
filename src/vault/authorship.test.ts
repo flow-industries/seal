@@ -18,7 +18,6 @@ import {
   type RunPolicy,
   signEntry,
 } from "../crypto/authorship.ts";
-import { createAccessRecipient } from "../crypto/slots.ts";
 import { SyncFailure } from "../sync/records.ts";
 import { VaultSyncEngine } from "../sync/vault-engine.ts";
 import {
@@ -28,7 +27,6 @@ import {
   type VaultSnapshot,
   type VaultSnapshotTransport,
 } from "../sync/vault-snapshot.ts";
-import { readVerifiedVaultRoot } from "../sync/vault-transport.ts";
 import { createSession, type TrustLoss, type VaultSession } from "./session.ts";
 import { revisionDigest } from "./storage.ts";
 
