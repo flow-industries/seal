@@ -670,9 +670,25 @@ describe("a device vault's writes follow the session's carry rules", () => {
     // A flush of the view the device was shown, never edited, writes nothing either.
     await vault.saveNote(shown);
     expect(await row("a")).toMatchObject(newer);
-    await vault.saveNote({ ...shown, source: "# A, mine" });
-    expect(await row("a")).toMatchObject({
+    // A move asked for on that view isn't applied.
+    await expect(
+      vault.saveNote({ ...shown, path: "Sub/A.mdx" }),
+    ).rejects.toBeInstanceOf(NoteChangedError);
+    expect(await row("a")).toMatchObject({ ...newer, name: "A.mdx" });
+    // Typed on the view the other admin's edit replaced, it is kept beside their edit, signed as the device's typing.
+    const { kept } = await vault.saveNote({ ...shown, source: "# A, mine" });
+    if (!kept) throw new Error("The typing replaced the other admin's edit");
+    expect(kept.path).toMatch(/^A conflict [0-9a-f]{8}\.mdx$/u);
+    expect(await row("a")).toMatchObject(newer);
+    expect(await row(kept.id)).toMatchObject({
       text: "# A, mine",
+      signer: ids.device,
+    });
+    expect(
+      await vault.saveNote({ ...kept, source: "# A, mine, more" }),
+    ).not.toHaveProperty("kept");
+    expect(await row(kept.id)).toMatchObject({
+      text: "# A, mine, more",
       signer: ids.device,
     });
     expect(losses).toEqual([]);
@@ -769,19 +785,13 @@ describe("a device vault's writes follow the session's carry rules", () => {
     });
   }, 30_000);
 
-  test("moving an older view it didn't edit only renames, keeping the newer text", async () => {
-    const { vault, losses, entry, replace, view, row, rows, owner } =
-      await carried();
+  test("moving its own older view, unedited, only renames and keeps the text it saved since", async () => {
+    const { vault, losses, view, row, rows } = await carried();
     const older = await view("Plain.md");
-    await replace(
-      await entry(
-        owner,
-        { id: "plain", name: "Plain.md", revisionCounter: 2 },
-        "# Plain, edited on the passkey",
-        "plain-2",
-      ),
-    );
-    await vault.sync();
+    const { revision: newer } = await vault.saveNote({
+      ...older,
+      source: "# Plain, edited since",
+    });
     const moved = await vault.saveNote({ ...older, path: "Sub/Plain.md" });
     // The view the device holds is still the older one, so its next save is judged against that.
     expect(moved).toEqual({
@@ -791,13 +801,11 @@ describe("a device vault's writes follow the session's carry rules", () => {
     const plain = await row("plain");
     expect(plain).toMatchObject({
       name: "Plain.md",
-      text: "# Plain, edited on the passkey",
+      text: "# Plain, edited since",
     });
-    expect(plain?.revision).not.toBe("plain-2");
+    expect(plain?.revision).not.toBe(newer);
     expect((await rows()).find((value) => value.name === "Sub")).toBeDefined();
-    expect((await view("Sub/Plain.md")).source).toBe(
-      "# Plain, edited on the passkey",
-    );
+    expect((await view("Sub/Plain.md")).source).toBe("# Plain, edited since");
     // Saving that older view again, unedited, writes nothing.
     await vault.saveNote({ ...older, path: "Sub/Plain.md", ...moved });
     expect((await row("plain"))?.revision).toBe(plain?.revision);

@@ -959,7 +959,7 @@ describe("a migration this browser didn't see finish", () => {
     expect(await fresh.trust()).toBe("tofu");
   });
 
-  test("anything but this passkey's own lone migrate stays first use", async () => {
+  test("anything but this passkey's own lone migrate stays first use, unless this passkey signed it as other than a migrate (`selfSigned`)", async () => {
     const pds = memoryPds(owner);
     const { host } = flowId(listing(row(passkey.id)));
     const { key, vault, entries } = await multiEntryVault(pds, []);
@@ -987,7 +987,7 @@ describe("a migration this browser didn't see finish", () => {
         recipients: [admin.recipient, other.recipient],
         signer: admin,
       },
-      // This passkey's and alone, but not a migration from unsigned.
+      // This passkey's and alone, but not a migration from unsigned: its own signature is trust enough.
       {
         kind: "change" as const,
         sequence: 2,
@@ -995,7 +995,8 @@ describe("a migration this browser didn't see finish", () => {
         signer: admin,
       },
     ];
-    for (const statement of statements) {
+    const trusted = ["tofu", "tofu", "created"] as const;
+    for (const [index, statement] of statements.entries()) {
       const access = await createAccess(key, context, statement);
       const writer = new AuthVaultTransport(pds.rpc, {
         key,
@@ -1006,7 +1007,7 @@ describe("a migration this browser didn't see finish", () => {
       await writer.writeSnapshot(entries, pds.stored?.cid ?? null);
       writer.stop();
       const opened = await unlockVault(await y.port(), {}, true);
-      expect(await y.trust()).toBe("tofu");
+      expect(await y.trust()).toBe(trusted[index]);
       opened.runtime.lock();
       await y.reset(vault);
     }
@@ -1136,7 +1137,9 @@ describe("a migration write that keeps failing", () => {
     // The race below must run its own sync, not join the one the runtime starts when it opens.
     await other.runtime.sync?.();
     const records = pds.rpc.records.bind(pds.rpc);
+    const stuckAt = pds.commits;
     let raced = false;
+    let moved = false;
     pds.rpc.records = async (operation) => {
       if (operation.method === "put" && !raced) {
         raced = true;
@@ -1147,12 +1150,15 @@ describe("a migration write that keeps failing", () => {
           source: "# Raced",
         });
         await other.runtime.sync?.();
+        moved = pds.commits > stuckAt;
       }
       return records(operation);
     };
-    await expect(unlockVault(await a.port(), {}, true)).rejects.toBeInstanceOf(
-      MigrationInterruptedError,
-    );
+    const migrating = unlockVault(await a.port(), {}, true);
+    await migrating.catch(() => {});
+    // The other session's write landed first, so the migration's own put met a moved root.
+    expect(moved).toBe(true);
+    await expect(migrating).rejects.toBeInstanceOf(MigrationInterruptedError);
     expect("version" in (await rootOf(pds))).toBe(false);
     other.runtime.lock();
     const retried = await unlockVault(await a.port(), {}, true);
@@ -1464,7 +1470,8 @@ describe("starting over with a v1 file", () => {
     }
     expect(pds.commits).toBe(committed);
     expect(await b.trust()).toBe("created");
-    expect(await y.trust()).toBe("tofu");
+    // The re-key is this passkey's own `change` over a key it made, so the browser that never pinned the vault trusts it too (`selfSigned`).
+    expect(await y.trust()).toBe("created");
   });
 
   test("by another passkey: browsers pinned to this one refuse, say why, and clearing site data is the way back", async () => {

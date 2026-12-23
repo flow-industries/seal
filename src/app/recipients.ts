@@ -1,6 +1,6 @@
 import type { VaultRecipient } from "../crypto/access-v3.ts";
 
-const kindNames = {
+export const kindNames = {
   passkey: "Passkey",
   recovery: "Recovery file",
   device: "Device",
@@ -11,7 +11,9 @@ export const unconfirmed = (recipient: VaultRecipient) =>
   recipient.kind === "passkey" && !recipient.signPublicKey;
 /** Why a browser whose pin was trusted on first use can't change access, and what it can do instead. */
 export const UNTRUSTED_BROWSER =
-  "This browser trusted your notepad the first time it opened it, so it can’t change who has access. It can still read, write and download a recovery file. Recovering with a recovery file here lets it change access, but removes every other passkey and device.";
+  "This browser trusted your notepad the first time it opened it, so it can’t change who has access. It can still read, write and download a recovery file.";
+/** The same, where the person isn't looking at Access, which holds the way out. */
+export const UNTRUSTED_BROWSER_ELSEWHERE = `${UNTRUSTED_BROWSER} To change who has access from here, reset your notepad to just this passkey under Access.`;
 export function recipientName(recipient: VaultRecipient, self?: string) {
   if (recipient.id === self) return "This passkey";
   const name = recipient.label ?? kindNames[recipient.kind];

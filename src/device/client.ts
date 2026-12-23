@@ -46,12 +46,13 @@ import {
   type VaultRecordV2,
   vaultRecordSchema,
 } from "../sync/vault-transport.ts";
-import type {
-  AssetSummary,
-  MoveOptions,
-  RevisionBase,
-  TrustLoss,
-  VaultSession,
+import {
+  type AssetSummary,
+  ChangedElsewhereError,
+  type MoveOptions,
+  type RevisionBase,
+  type TrustLoss,
+  type VaultSession,
 } from "../vault/session.ts";
 import {
   deleteVaultDatabase,
@@ -139,14 +140,18 @@ export type DeviceNote = Pick<
  * unless its `revision` and `digest` name the stored revision itself, and
  * also when a sync lands mid-write, even one that changed another note: read
  * again and retry. Without it, a base this device can place on an older
- * revision is an edit of that revision, and the write replaces whatever
- * landed since, such as another device's edit a sync brought in after the
- * caller read.
+ * revision is an edit of that revision: a note's typed text is kept beside
+ * another writer's newer text (`SavedDeviceNote.kept`), and an attachment's
+ * bytes replace whatever landed since.
  */
 export interface WriteOptions extends MoveOptions {
   current?: boolean;
 }
 
+/** The revision a save's content now has; `kept` is the new note it went to when another writer had changed the one it was typed on. */
+export interface SavedDeviceNote extends RevisionBase {
+  kept?: DeviceNote;
+}
 /** An attachment as `DeviceVault.listAttachments` lists it: everything but its bytes. */
 export type DeviceAttachment = AssetSummary;
 /** An attachment to save; an existing one's `revision` and `digest` name the revision the device's copy came from. */
@@ -174,14 +179,14 @@ export interface DeviceVault {
    * and resolves with the revision the saved content now has: pass it as the
    * next save's `revision` and `digest`, with no `read` in between. A new
    * `id` creates the note and a new `path` moves it; a save that changes
-   * nothing writes nothing. A move of an older view the person didn't edit
-   * keeps the newer text and only renames, so it resolves with that older
-   * revision: read the note again to see the text it kept. An edited save of
-   * an older view replaces the newer text, unless `options.current` refuses
-   * it. An existing note saved without a revision this device can place
-   * throws `NoteChangedError`.
+   * nothing writes nothing. When another writer changed the note's text
+   * after that revision, the note keeps their change and the typed text is
+   * kept beside it as a new note, `kept`, to go on editing in. An existing
+   * note saved without a revision this device can place throws
+   * `NoteChangedError`, and so does a move, without typed text, of a view
+   * another writer replaced.
    */
-  saveNote(note: DeviceNote, options?: WriteOptions): Promise<RevisionBase>;
+  saveNote(note: DeviceNote, options?: WriteOptions): Promise<SavedDeviceNote>;
   /** Every attachment outside the trash, without its bytes. */
   listAttachments(): Promise<DeviceAttachment[]>;
   /** An attachment's bytes, as a copy the caller may zero. */
@@ -710,7 +715,10 @@ async function swapped<T>(current: boolean, write: () => Promise<T>) {
   try {
     return await write();
   } catch (error) {
-    if (current && error instanceof StaleWriteError)
+    if (
+      error instanceof ChangedElsewhereError ||
+      (current && error instanceof StaleWriteError)
+    )
       throw new NoteChangedError();
     throw error;
   }
@@ -755,11 +763,18 @@ function sessionVault(
         const base = baseOf(note, options);
         if (!(await session.places(note.id, base)))
           throw new NoteChangedError();
-        return swapped(!!base?.current, () =>
+        const { kept, ...saved } = await swapped(!!base?.current, () =>
           session.saveNote(note.id, note.path, note.source, undefined, base, {
             repairLinks: options.repairLinks,
           }),
         );
+        if (!kept) return { revision: saved.revision, digest: saved.digest };
+        const { id, path, revision, digest } = kept;
+        return {
+          revision,
+          digest,
+          kept: { id, path, source: note.source, revision, digest },
+        };
       }),
     listAttachments: () => tracked(() => session.listAssets()),
     readAttachment: (id) => tracked(() => session.openAsset(id)),

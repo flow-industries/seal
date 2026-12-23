@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { NoteTransportError } from "@flow-industries/id";
 import { flowIdAnswered, flowPasskeys } from "./flow-passkeys.ts";
 
 const servers: ReturnType<typeof Bun.serve>[] = [];
@@ -163,4 +164,8 @@ test("a server error, a rate limit, a failed request or a request that never lef
     ),
   ).toBe(false);
   expect(flowIdAnswered(new Error("Account changed"))).toBe(false);
+  // An SDK transport error that reached here would carry status 0, which is under 500 but no answer.
+  expect(flowIdAnswered(new NoteTransportError("CONNECTION_LOST", 0))).toBe(
+    false,
+  );
 });

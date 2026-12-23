@@ -445,20 +445,56 @@ async function sharedWithAnotherPasskey() {
   const byOther = (item: Parameters<typeof noteEntry>[3], source: string) =>
     w.entryBy(signerOf(other), item, source);
   const losses: TrustLoss[] = [];
+  let pds = remote([], access.metadata);
   return {
     byOther,
     losses,
     async open(entries: SnapshotEntry[]) {
-      const pds = remote(entries, access.metadata);
+      pds = remote(entries, access.metadata);
       const session = w.open(w.admin, access.metadata);
       session.subscribeTrustLoss((loss) => losses.push(loss));
       await pds.sync(session);
       return session;
     },
+    /** Publishes `entry` in place of the PDS entry with its id, and syncs it into `session`. */
+    async publish(session: VaultSession, entry: SnapshotEntry) {
+      pds.replace([
+        ...pds.entries.filter((value) => value.id !== entry.id),
+        entry,
+      ]);
+      await pds.sync(session);
+    },
   };
 }
 
-test("moving or trashing another passkey's MDX writes it unsigned and says so", async () => {
+test("typing on another passkey's MDX that changed again is kept beside it unsigned, and says so", async () => {
+  const t = await sharedWithAnotherPasskey();
+  const session = await t.open([
+    await t.byOther({ id: "board", name: "Board.mdx" }, "# Board"),
+  ]);
+  const shown = await session.database.items.get("board");
+  if (!shown) throw new Error("Missing Board.mdx");
+  const again = await t.byOther(
+    { id: "board", name: "Board.mdx", revisionCounter: 2 },
+    "# Board, again",
+  );
+  await t.publish(session, again);
+  const { kept } = await session.saveNote(
+    "board",
+    "Board.mdx",
+    "# Board, typed here",
+    undefined,
+    { revision: shown.revision, digest: await revisionDigest(shown) },
+  );
+  if (!kept) throw new Error("The typing replaced the other passkey's edit");
+  expect((await session.database.items.get(kept.id))?.author).toBeUndefined();
+  expect(t.losses).toEqual([{ unsigned: [kept.path], stale: [] }]);
+  const board = await session.database.items.get("board");
+  expect(board?.revision).toBe(again.revision);
+  expect(board?.author).toEqual(again.author);
+});
+
+test("E1: moving or trashing another passkey's MDX writes it unsigned and says so", async () => {
   const t = await sharedWithAnotherPasskey();
   const session = await t.open([
     await t.byOther(
@@ -756,8 +792,18 @@ test("a device signs only what it typed: not a move whose link repair rewrote th
   expect(newer?.revision).toBe("plain-2");
   await session.saveNote("plain", "Plain.md", "# Plain", undefined, shown);
   expect(await row("plain")).toEqual(newer);
-  await session.saveNote("plain", "Plain.md", "# Mine", undefined, shown);
-  expect((await row("plain"))?.author?.recipientId).toBe(w.device.recipientId);
+  // Typed on the view the admin's edit replaced, it is kept beside that edit, signed as the device's typing.
+  const { kept } = await session.saveNote(
+    "plain",
+    "Plain.md",
+    "# Mine",
+    undefined,
+    shown,
+  );
+  if (!kept) throw new Error("The typing replaced the admin's edit");
+  expect(await row("plain")).toEqual(newer);
+  expect(await session.open(kept.id)).toBe("# Mine");
+  expect((await row(kept.id))?.author?.recipientId).toBe(w.device.recipientId);
 
   await session.rename("page", "Sub/Page.mdx");
   expect(await session.open("page")).not.toBe("[t](Target.md)");
@@ -814,7 +860,7 @@ test("a device's save of the stored row's own bytes writes nothing, whatever bas
   expect(losses).toEqual([]);
 });
 
-test("a device's save over a view it can't place, or over none, is unsigned and reports the admin code it replaces", async () => {
+test("a device's save over a view it can't place is kept beside another writer's note, and over none is unsigned and reports the admin code it replaces", async () => {
   const w = await world();
   const pds = remote(
     [
@@ -831,9 +877,20 @@ test("a device's save over a view it can't place, or over none, is unsigned and 
     (await session.database.items.get(id))?.author?.recipientId ?? null;
   const unplaced = { revision: "gone", digest: "0".repeat(64) };
 
-  await session.saveNote("page", "Page.mdx", "# stale", undefined, unplaced);
-  expect(await signer("page")).toBeNull();
-  expect(losses).toEqual([{ unsigned: ["Page.mdx"], stale: [] }]);
+  // A view it can't place may be any old copy, so the admin's note stays and the typing is kept beside it, unsigned.
+  const { kept } = await session.saveNote(
+    "page",
+    "Page.mdx",
+    "# stale",
+    undefined,
+    unplaced,
+  );
+  if (!kept) throw new Error("The typing replaced the admin's note");
+  expect(await signer("page")).toBe(w.admin.recipientId);
+  expect(await session.open("page")).toBe("# v1");
+  expect(await session.open(kept.id)).toBe("# stale");
+  expect(await signer(kept.id)).toBeNull();
+  expect(losses).toEqual([{ unsigned: [kept.path], stale: [] }]);
   await pds.sync(session);
   pds.replace([
     ...pds.entries.filter((entry) => entry.id !== "page"),

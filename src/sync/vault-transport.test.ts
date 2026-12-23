@@ -390,22 +390,44 @@ test("relocating only the outer namespace preserves encrypted root, access and s
 });
 
 test.each([
-  ["QUOTA", "quota"],
-  ["RATE_LIMITED", "rate-limited"],
-  ["PDS_UNAVAILABLE", "offline"],
-  ["CONNECTION_LOST", "connection"],
-  ["UPLOAD_INCOMPLETE", "connection"],
-  ["UPLOAD_BUSY", "busy"],
-])("an upload refused with %s is a %s sync failure", async (code, reason) => {
+  ["QUOTA", 413, undefined, "quota"],
+  ["RATE_LIMITED", 429, undefined, "rate-limited"],
+  ["PDS_UNAVAILABLE", 503, undefined, "offline"],
+  ["CONNECTION_LOST", 0, undefined, "connection"],
+  ["UPLOAD_INCOMPLETE", 408, undefined, "connection"],
+  ["UPLOAD_BUSY", 429, 7, "busy"],
+  ["UPLOAD_BUSY", 429, undefined, "busy"],
+] as const)(
+  "an upload failing with %s (%i, Retry-After %p) is a %s sync failure",
+  async (code, status, retryAfter, reason) => {
+    const f = await fixture();
+    const adapter = new AuthVaultTransport(f.rpc, { ...f, ...f.state });
+    f.rpc.upload = async () => {
+      throw new NoteTransportError(code, status, retryAfter);
+    };
+    const failure = await adapter.writeSnapshot([], null).catch((e) => e);
+    expect(failure).toBeInstanceOf(SyncFailure);
+    expect(failure).toMatchObject({ reason, retryAfter });
+    expect(f.puts).toBe(0);
+    adapter.stop();
+    f.key.fill(0);
+  },
+);
+
+test("a put whose answer never arrives is a connection failure, and the transport sends it once", async () => {
   const f = await fixture();
   const adapter = new AuthVaultTransport(f.rpc, { ...f, ...f.state });
-  f.rpc.upload = async () => {
-    throw { code, status: 429 };
+  const records = f.rpc.records;
+  f.rpc.records = async (operation) => {
+    const answer = await records(operation);
+    if (operation.method === "put")
+      throw new NoteTransportError("CONNECTION_LOST", 0);
+    return answer;
   };
   await expect(adapter.writeSnapshot([], null)).rejects.toMatchObject({
-    reason,
+    reason: "connection",
   });
-  expect(f.puts).toBe(0);
+  expect(f.puts).toBe(1);
   adapter.stop();
   f.key.fill(0);
 });
@@ -503,6 +525,22 @@ test.each([
   [new Error("CONNECTION_LOST"), undefined],
   [null, undefined],
 ] as const)("transientFailure reads %p as %p", (error, transient) => {
+  expect(transientFailure(error)).toBe(transient);
+});
+
+test.each([
+  [new NoteTransportError("CONNECTION_LOST", 0), "connection"],
+  [new NoteTransportError("UPLOAD_INCOMPLETE", 408), "connection"],
+  [new NoteTransportError("UPLOAD_BUSY", 429, 3), "busy"],
+  [new SyncFailure("connection", "Encrypted sync unavailable"), "connection"],
+  [new SyncFailure("busy", "Encrypted sync unavailable", 3), "busy"],
+  [new NoteTransportError("PDS_UNAVAILABLE", 503), undefined],
+  [new NoteTransportError("RATE_LIMITED", 429, 60), undefined],
+  [new NoteTransportError("CONFLICT", 409), undefined],
+  [new SyncFailure("offline", "Encrypted sync unavailable"), undefined],
+  [new TypeError("Failed to fetch"), undefined],
+  [null, undefined],
+] as const)("%p is a transient %p failure", (error, transient) => {
   expect(transientFailure(error)).toBe(transient);
 });
 

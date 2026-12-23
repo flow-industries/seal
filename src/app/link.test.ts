@@ -29,6 +29,7 @@ import {
 } from "../crypto/link.ts";
 import { passkeyRequestChallenge } from "../crypto/passkey-proof.ts";
 import { handedCheckpoint, LINK_UNVERIFIED } from "../device/client.ts";
+import { SyncFailure } from "../sync/records.ts";
 import {
   readVerifiedVaultRoot,
   type VaultRecordV2,
@@ -48,6 +49,7 @@ import {
   LINK_SECRET_MISMATCH,
   LinkCleanupError,
   LinkedWithCleanupError,
+  LinkUnconfirmedError,
   linkedCheckpoint,
   PASSKEY_REQUEST_EXPIRED,
   type RecipientRequest,
@@ -91,6 +93,14 @@ async function fixture(initial?: {
   const writes: VaultRecordV2[] = [];
   const scopes: (string | undefined)[] = [];
   let failPublish = false;
+  /** The next put leaves, lands only if `lands`, and its answer is lost as `error`; with `readBackFails`, so is the next header read. */
+  let lostAnswer:
+    | { error: Error; lands: boolean; readBackFails: boolean }
+    | undefined;
+  let failNextRead = false;
+  /** The next put is refused, as the PDS's swap check or a rate limit refuses one: nothing lands. */
+  let refusedPut: Error | undefined;
+  let readsSincePublish = 0;
   const passkeys = new Map<string, SoftwarePasskey>();
   const port: UnlockPort = {
     current: () => ({
@@ -104,14 +114,37 @@ async function fixture(initial?: {
       checkpoint = value;
     },
     resolve: async () => ({ did, active: true, authorized: true }),
-    readHeader: async () => ({ header, cid: `cid-${cid}` }),
-    publish: async (publishedKey, state, expectedCid, scope) => {
+    readHeader: async () => {
+      readsSincePublish++;
+      if (failNextRead) {
+        failNextRead = false;
+        throw new SyncFailure("connection", "Encrypted sync unavailable");
+      }
+      return { header, cid: `cid-${cid}` };
+    },
+    // Like the SDK port, it reports `mayHaveLanded` only for a put that settled without a refusal.
+    publish: async (publishedKey, state, expectedCid, scope, mayHaveLanded) => {
       scopes.push(scope);
-      if (failPublish) throw new Error("PDS unavailable");
+      readsSincePublish = 0;
+      if (failPublish) {
+        // The outage that stopped the put before it left is still there for any read after it.
+        failNextRead = true;
+        throw new Error("PDS unavailable");
+      }
+      const refusal = refusedPut;
+      refusedPut = undefined;
+      if (refusal) throw refusal;
       if (expectedCid !== `cid-${cid}`) throw new Error("CONFLICT");
-      header = await encryptedHeader(publishedKey, state, did);
-      writes.push(header);
-      cid++;
+      const lost = lostAnswer;
+      lostAnswer = undefined;
+      failNextRead = lost?.readBackFails ?? false;
+      if (!lost || lost.lands) {
+        header = await encryptedHeader(publishedKey, state, did);
+        writes.push(header);
+        cid++;
+      }
+      mayHaveLanded?.();
+      if (lost) throw lost.error;
     },
     evaluatePrf: async (input) => {
       expect(input).toEqual(await v2PrfInput());
@@ -152,6 +185,13 @@ async function fixture(initial?: {
     scopes,
     failPublishes: () => {
       failPublish = true;
+    },
+    loseNextAnswer: (error: Error, lands: boolean, readBackFails = false) => {
+      lostAnswer = { error, lands, readBackFails };
+    },
+    readsSincePublish: () => readsSincePublish,
+    refuseNextPut: (error: Error) => {
+      refusedPut = error;
     },
   };
 }
@@ -418,6 +458,148 @@ describe("linking a device", () => {
       { deviceId: DEVICE_ID, recipientId: recipient.id },
     ]);
     expect(f.header()).toBe(before);
+  });
+  describe("a publish whose put left and whose answer never came", () => {
+    const dropped = () =>
+      new SyncFailure("connection", "Encrypted sync unavailable");
+    test("keeps the approval when the vault lists the device, and says it is linked", async () => {
+      const f = await fixture();
+      const { seed, recipient } = await device();
+      const g = grant();
+      f.loseNextAnswer(dropped(), true);
+      const outcome = await add(f, request(recipient, g)).catch(
+        (error: Error) => error,
+      );
+      expect(outcome).toBeInstanceOf(LinkedWithCleanupError);
+      expect(outcome).toMatchObject({ deviceId: DEVICE_ID });
+      expect(g.calls).toMatchObject({ approved: 1, revokeAttempts: 0 });
+      expect(await handed(f, seed)).not.toBeNull();
+      await expect(add(f, request(recipient, grant()))).rejects.toThrow(
+        ALREADY_LISTED,
+      );
+    });
+    test("undoes the approval when the vault doesn't list the device", async () => {
+      const f = await fixture();
+      const { recipient } = await device();
+      const before = f.header();
+      const g = grant();
+      const error = dropped();
+      f.loseNextAnswer(error, false);
+      await expect(add(f, request(recipient, g))).rejects.toBe(error);
+      expect(f.readsSincePublish()).toBe(1);
+      expect(g.calls.revoked).toEqual([
+        { deviceId: DEVICE_ID, recipientId: recipient.id },
+      ]);
+      expect(f.header()).toBe(before);
+    });
+    test("undoes the approval on a refused put without reading the vault back", async () => {
+      const f = await fixture();
+      const { recipient } = await device();
+      const before = f.header();
+      const g = grant();
+      const conflict = new SyncFailure(
+        "conflict",
+        "Encrypted sync unavailable",
+      );
+      f.refuseNextPut(conflict);
+      await expect(add(f, request(recipient, g))).rejects.toBe(conflict);
+      expect(f.readsSincePublish()).toBe(0);
+      expect(g.calls.revoked).toEqual([
+        { deviceId: DEVICE_ID, recipientId: recipient.id },
+      ]);
+      expect(f.header()).toBe(before);
+    });
+    test("a read-back signed by an admin the pin doesn't name is never taken as linked", async () => {
+      const f = await fixture();
+      const owner = f.admin;
+      if (!owner) throw new Error("Missing owner");
+      const intruder = await passkeyAdmin(prfFor(4), "intruder", did);
+      const { recipient } = await device();
+      // Someone holding the vault key lists the device under an admin of their own.
+      const planted = await encryptedHeader(
+        f.key,
+        await signedVault(
+          f.key,
+          { did, vault: pinnedVault(f).vault, epoch: 1 },
+          [owner.recipient, intruder.recipient, recipient],
+          intruder,
+          "change",
+          2,
+        ),
+        did,
+      );
+      const publish = f.port.publish;
+      f.port.publish = async (...args: Parameters<UnlockPort["publish"]>) => {
+        try {
+          return await publish(...args);
+        } finally {
+          f.setHeader(planted);
+        }
+      };
+      f.loseNextAnswer(dropped(), false);
+      const g = grant();
+      const outcome = await add(f, request(recipient, g)).catch(
+        (error: Error) => error,
+      );
+      expect(outcome).toBeInstanceOf(LinkUnconfirmedError);
+      expect(g.calls).toMatchObject({ approved: 1, revokeAttempts: 0 });
+    });
+    test("a legacy co-passkey's landed change reads back against the upgrade it was signed over", async () => {
+      const key = new Uint8Array(32).fill(9);
+      const owner = await passkeyAdmin(prfFor(7), "connected", did);
+      const co = await passkeyAdmin(prfFor(8), "co", did);
+      const legacyCo = {
+        id: co.recipient.id,
+        kind: "passkey" as const,
+        role: "admin" as const,
+        boxPublicKey: co.recipient.boxPublicKey,
+      };
+      const vault = crypto.randomUUID();
+      const state = await signedVault(
+        key,
+        { did, vault, epoch: 1 },
+        [owner.recipient, legacyCo],
+        owner,
+        "migrate",
+      );
+      const f = await fixture({
+        key,
+        header: await encryptedHeader(key, state, did),
+        checkpoint: savedCheckpoint(state),
+      });
+      f.connect("co", 8);
+      const { recipient } = await device();
+      const publish = f.port.publish;
+      let publishes = 0;
+      // The first publish is the co-passkey's upgrade; the second, the change, lands and loses its answer.
+      f.port.publish = async (...args: Parameters<UnlockPort["publish"]>) => {
+        if (++publishes === 2) f.loseNextAnswer(dropped(), true);
+        return publish(...args);
+      };
+      const g = grant();
+      const outcome = await add(f, request(recipient, g)).catch(
+        (error: Error) => error,
+      );
+      expect(f.writes).toHaveLength(2);
+      expect(outcome).toBeInstanceOf(LinkedWithCleanupError);
+      expect(g.calls).toMatchObject({ approved: 1, revokeAttempts: 0 });
+    });
+    test.each([true, false])(
+      "keeps the approval and says it couldn't confirm when the vault can't be read back either (landed: %p)",
+      async (lands) => {
+        const f = await fixture();
+        const { recipient } = await device();
+        const g = grant();
+        const error = dropped();
+        f.loseNextAnswer(error, lands, true);
+        const outcome = await add(f, request(recipient, g)).catch(
+          (caught: Error) => caught,
+        );
+        expect(outcome).toBeInstanceOf(LinkUnconfirmedError);
+        expect(outcome).toMatchObject({ cause: error });
+        expect(g.calls).toMatchObject({ approved: 1, revokeAttempts: 0 });
+      },
+    );
   });
   test("refuses before any approval: a forged id, an agent, a listed device, a full vault or switched-off linking", async () => {
     const f = await fixture();

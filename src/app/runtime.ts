@@ -29,6 +29,13 @@ export interface NoteView {
   origin?: RevisionOrigin;
 }
 
+/** Where a save kept its change instead of its note, which another writer changed or removed meanwhile (`ConflictCopy`). */
+export interface KeptBeside {
+  copy: NoteView;
+  removed?: "trashed" | "deleted";
+  /** The copy sync made of this device's unsynced edit to the note. */
+  earlier?: { id: string; path: string };
+}
 /** A note matching a search, with the line of the task it matched when the query names tasks. */
 export interface NoteSearchResult {
   id: string;
@@ -49,11 +56,24 @@ export interface NoteRuntime {
   folders(): Promise<string[]>;
   createFolder(path: string): Promise<void>;
   trash(): Promise<NoteView[]>;
-  /** `endorsed`: the `holdsCode` digest of the row to sign as the person's own rather than drop another admin's signature. */
-  restore(id: string, endorsed?: string): Promise<void>;
+  /**
+   * Puts a trashed note back under a new id, which it resolves with: at the
+   * top of the notepad, or with `inPlace` in its old folder when that still
+   * has room. `endorsed`: the `holdsCode` digest of the row to sign as the
+   * person's own rather than drop another admin's signature.
+   */
+  restore(id: string, endorsed?: string, inPlace?: boolean): Promise<string>;
   permanentRemove(id: string): Promise<void>;
-  /** `provenance` marks content the person didn't type in the editor (see `Provenance`). */
-  save(note: NoteView, provenance?: Provenance): Promise<void>;
+  /**
+   * `provenance` marks content the person didn't type in the editor (see
+   * `Provenance`). Resolves with the conflict copy that holds `note.source`
+   * when another writer changed the note's text after `note.revision`; the
+   * note itself keeps their change (`ConflictCopy`).
+   */
+  save(
+    note: NoteView,
+    provenance?: Provenance,
+  ): Promise<KeptBeside | undefined>;
   /**
    * Who wrote code that saving `note` from `sources` would sign and so let
    * run by itself; ask the person first. Null when it would promote nothing.
@@ -248,6 +268,20 @@ export class AccessRemovedError extends UnlockError {
   }
 }
 /**
+ * The notepad at `cid` has no slot for this passkey, and this browser's pin
+ * doesn't name it as an admin. The person may replace exactly that record
+ * with a new notepad (`UnlockOptions.startOver`).
+ */
+export class NotListedError extends UnlockError {
+  readonly cid: string;
+  constructor(cid: string) {
+    super(
+      "This passkey can’t open your notepad. Use the passkey you set it up with, or a recovery file. If you have neither, you can start a new notepad.",
+    );
+    this.cid = cid;
+  }
+}
+/**
  * A device pinned before the recovery recipient that just signed a change
  * existed can't verify it: its pin has no path to that admin. Linking again
  * hands it the current pin.
@@ -369,16 +403,24 @@ export const MIGRATION_PENDING =
  */
 export class RekeyBlockedError extends UnlockError {
   readonly failed: UnsealedEntry[];
-  constructor(failed: UnsealedEntry[], revoked = false) {
+  constructor(failed: UnsealedEntry[], revoked = false, reset = false) {
     const items = failed.length === 1 ? "one item" : `${failed.length} items`;
-    super(
-      revoked
+    let message: string;
+    if (reset)
+      message = revoked
+        ? `NOTE couldn’t re-encrypt ${items}, so the reset didn’t finish, though linked devices were already signed out. Remove the items to finish.`
+        : `NOTE couldn’t re-encrypt ${items}, so nothing was reset. Remove them to finish.`;
+    else
+      message = revoked
         ? `NOTE couldn’t re-encrypt ${items}, so the removal didn’t finish. Whoever you removed can still read new notes until it does. Remove the items to finish.`
-        : `NOTE couldn’t re-encrypt ${items}, so nobody was removed. They may have been written by the device you’re removing. Remove them to finish.`,
-    );
+        : `NOTE couldn’t re-encrypt ${items}, so nobody was removed. They may have been written by the device you’re removing. Remove them to finish.`;
+    super(message);
     this.failed = failed;
   }
 }
+/** A reset that didn't publish: everyone listed before still opens the vault's current key. */
+export const RESET_INCOMPLETE =
+  "Resetting who can open your notepad didn’t finish. Until you try again, everyone listed before can still open it.";
 /** A removal that didn't publish: the removed holders still open the vault's current key. */
 export class AccessChangeIncompleteError extends UnlockError {
   constructor(names: string, plural: boolean) {
@@ -413,8 +455,14 @@ export interface StrandedEdits {
 
 /** An admin's change to who can open a signed vault. */
 export interface AccessChange {
-  /** Recipient ids to remove. Any removal re-keys the whole vault under a new epoch. */
+  /** Recipient ids to remove. Any removal re-keys the whole vault under a new epoch. With `reset`, everyone listed but this passkey, exactly as the person saw them. */
   revoke: string[];
+  /**
+   * The person, on a browser that can't change access, chose to give the
+   * notepad a new key only this passkey opens (`changeVaultAccess`). Only
+   * the Access panel's confirmation sets it.
+   */
+  reset?: true;
   /** A recovery file the person already saved, whose recipient this change lists. */
   recovery?: RecoveryFileV2;
   /** `digest`s of entries a re-key couldn't re-seal (`RekeyBlockedError`) that the person chose to delete. */
@@ -428,6 +476,23 @@ export interface UnlockOptions {
   /** The person accepted that turning on signed access drops these entries from this root (`MigrationConfirmationError`). */
   confirmMigration?: MigrationConfirmation;
   resetLegacy?: boolean;
+  /**
+   * The person confirmed deleting the notepad at `cid`, which this passkey
+   * can't open (`NotListedError`), for a new one only this passkey opens.
+   * Only the locked screen's typed confirmation sets it.
+   */
+  startOver?: { cid: string };
   change?: AccessChange;
 }
 export type UnlockVault = (options?: UnlockOptions) => Promise<UnlockResult>;
+
+export const LEGACY_RESET_UNCONFIRMED =
+  "Couldn’t confirm the reset. Go back, then unlock again before retrying.";
+/** This passkey opens the record, or this browser's pin names it an admin: Access, not a start-over, changes that notepad. */
+export const START_OVER_LISTED =
+  "This passkey can open your notepad, so nothing was deleted. Unlock to open it.";
+/** The put went out but never came back confirmed, so the old notepad may already be replaced. */
+export const START_OVER_UNCONFIRMED =
+  "Couldn’t confirm your new notepad. Linked devices were signed out; link them again once your notepad opens. Unlock again before trying anything else.";
+/** A start-over failed once its write went out and the PDS didn't refuse it, so the old notepad may already be replaced, whatever stopped it. */
+export class ResetUnconfirmedError extends UnlockError {}

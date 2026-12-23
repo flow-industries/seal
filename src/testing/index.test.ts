@@ -148,7 +148,7 @@ async function baseOf(vault: DeviceVault, path: string) {
   return { note, base: { revision: note.revision, digest: note.digest } };
 }
 
-test("a strict write refuses a base another device's synced edit replaced; a default one still replaces that edit", async () => {
+test("a strict write refuses a base another device's synced edit replaced; a default one keeps its text beside that edit", async () => {
   Dexie.dependencies.indexedDB = new IDBFactory();
   const admin = await adminBrowser(fakeFlowId());
   const a = await (await linkedDevice(admin, "Device A")).open();
@@ -186,7 +186,7 @@ test("a strict write refuses a base another device's synced edit replaced; a def
   await a.remove(id, moved);
   expect((await a.read()).notes).toEqual([]);
 
-  // Without `current`, the same stale plan is an edit of the older row and replaces B's text.
+  // Without `current`, the same stale plan is an edit of the older row, kept beside B's text.
   const again = crypto.randomUUID();
   await a.saveNote({ id: again, path: "Again.md", source: "first" });
   await a.sync();
@@ -195,8 +195,9 @@ test("a strict write refuses a base another device's synced edit replaced; a def
   await b.saveNote({ ...(await baseOf(b, "Again.md")).note, source: "B" });
   await b.sync();
   await a.sync();
-  await a.saveNote({ ...stale.note, source: "A's plan" });
-  expect((await baseOf(a, "Again.md")).note.source).toBe("A's plan");
+  const { kept } = await a.saveNote({ ...stale.note, source: "A's plan" });
+  expect((await baseOf(a, "Again.md")).note.source).toBe("B");
+  expect((await baseOf(a, kept?.path ?? "")).note.source).toBe("A's plan");
 }, 60_000);
 
 test("a strict attachment save refuses a base the device itself already wrote past", async () => {

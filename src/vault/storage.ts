@@ -174,6 +174,27 @@ export async function retireVaultDatabase(
     database.close();
   }
 }
+/**
+ * Deletes every epoch's database of `vault`, unsynced edits included, once a
+ * start-over replaced it and no key that opens them exists any more.
+ */
+export async function deleteVaultDatabases(
+  owner: string,
+  vault: string,
+): Promise<void> {
+  const first = databaseName(owner, vault, 1);
+  const names = await Dexie.getDatabaseNames();
+  await Promise.all(
+    names
+      .filter(
+        (name) =>
+          name === first ||
+          (name.startsWith(`${first}:`) &&
+            /^\d+$/u.test(name.slice(first.length + 1))),
+      )
+      .map((name) => Dexie.delete(name)),
+  );
+}
 /** Local edits in one epoch's database that haven't reached the PDS yet. */
 export async function pendingWrites(
   owner: string,

@@ -97,7 +97,9 @@ export async function openAdminVault(
   const runtime = await kit.openAdminVault(browserOf(admin));
   return {
     read: () => runtime.read(),
-    save: (note) => runtime.save(note),
+    async save(note) {
+      await runtime.save(note);
+    },
     async sync() {
       await runtime.sync();
     },

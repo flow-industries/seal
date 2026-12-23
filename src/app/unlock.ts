@@ -80,16 +80,22 @@ import { unconfirmed } from "./recipients.ts";
 import {
   AccessRemovedError,
   type DroppedPasskey,
+  LEGACY_RESET_UNCONFIRMED,
   MIGRATION_PENDING,
   type MigrationConfirmation,
   MigrationConfirmationError,
   MigrationInterruptedError,
   type NoteRuntime,
+  NotListedError,
   PasskeysUnavailableError,
   RecoveryConfirmationError,
   type RecoveryScope,
   RelinkRequiredError,
+  ResetUnconfirmedError,
+  START_OVER_LISTED,
+  START_OVER_UNCONFIRMED,
   SYNC_PENDING,
+  UnlockError,
   type UnlockOptions,
   type UnlockResult,
 } from "./runtime.ts";
@@ -113,7 +119,16 @@ export const WRITE_SIGNED_ACCESS = true;
  * sequence is unverified, so a hostile one near `MAX_SAFE_INTEGER` must not
  * push the recovery statement past the schema; honest vaults never get near.
  */
-const UNPINNED_SEQUENCE_CAP = 2 ** 32;
+export const UNPINNED_SEQUENCE_CAP = 2 ** 32;
+/**
+ * The root is another vault than the one this browser last held, and this
+ * passkey didn't sign it: it may be planted, so the copy never advises
+ * clearing the pin that refused it.
+ */
+export const VAULT_REPLACED = "Vault replaced since this device last held it";
+/** The root is another vault than the one this browser last held, and this very passkey signed it (`signedBy`): its own start-over. */
+export const VAULT_STARTED_OVER =
+  "Vault started over by this passkey since this device last held it";
 /** A recovery file whose key no longer opens the vault's root: v1 files bind one epoch, and a rotation retires them. */
 export const RECOVERY_SUPERSEDED = "Recovery file superseded";
 export interface VaultIdentity {
@@ -134,7 +149,8 @@ export type VaultHeader = VaultRecordV2;
  * How this browser came to trust its pin. A pin accepted from an earlier pin
  * keeps that pin's provenance, so one rooted in first use stays `tofu`.
  * - `created`: this browser made the vault or the epoch, a re-keying recovery
- *   included, or migrated a vault it already held (`migratedState`, `ownMigration`);
+ *   included, migrated a vault it already held (`migratedState`, `ownMigration`),
+ *   or found the root signed by the very passkey unlocking it (`selfSigned`);
  * - `handed`: an admin handed it over (`linkedCheckpoint`);
  * - `tofu`: trusted on first use, as is every pin saved before provenance was
  *   recorded.
@@ -149,6 +165,8 @@ export interface VerifiedVault {
   /** Null only for an unsigned v2 root. */
   pinned: PinnedAccess | null;
   ownRecipient: RecipientRef;
+  /** The admin a passkey unlock derived from its own PRF, never read from a root or cache; absent for a seed session. */
+  unlockedBy?: VaultRecipient;
 }
 export type PinnedVault = VerifiedVault & { pinned: PinnedAccess };
 /** The last vault a device accepted; `pinned` is null or absent until it accepts a signed statement. */
@@ -211,12 +229,22 @@ interface VaultPort<Identity> {
   readHeader(): Promise<{ header: VaultHeader; cid: string } | null>;
 }
 export interface UnlockPort extends VaultPort<VaultIdentity> {
-  /** `root`: only access changes, under the same key, so only the record is rewritten and no chunk moves. */
+  /** The header is this device's cached copy, not one just read from the PDS. */
+  cached?: true;
+  /**
+   * `root`: only access changes, under the same key, so only the record is
+   * rewritten and no chunk moves. `mayHaveLanded` runs once the record put
+   * has settled without an answer that proves nothing landed: it succeeded,
+   * no answer came back, or the answer may have come after the write. A put
+   * that never started, or one refused before it reached the record, leaves
+   * it unrun.
+   */
   publish(
     key: Uint8Array,
     state: VerifiedVault,
     expectedCid: string | null,
     scope?: "root",
+    mayHaveLanded?: () => void,
   ): Promise<void>;
   evaluatePrf(input: Uint8Array): Promise<Uint8Array>;
   /**
@@ -245,6 +273,11 @@ export interface UnlockPort extends VaultPort<VaultIdentity> {
     recipientIds: readonly string[] | { except: readonly string[] },
   ): Promise<void>;
   prepareLegacyReset?(): Promise<{
+    publish(key: Uint8Array, state: VerifiedVault): Promise<void>;
+  }>;
+  /** Replacing the notepad at `cid`, which this passkey can't open, with a new one (`prepareStartOver`). */
+  prepareStartOver?(cid: string): Promise<{
+    replaces: VaultHeader;
     publish(key: Uint8Array, state: VerifiedVault): Promise<void>;
   }>;
 }
@@ -315,6 +348,18 @@ export function assertTrustedPin(
   if (!pin) throw new Error(UNTRUSTED_PIN);
   return pin;
 }
+/**
+ * Which of `assertTrustedPin`'s first-use refusals this checkpoint will meet,
+ * so `/link` can say so before the person types anything; null when it meets
+ * neither. It only forecasts: the approval runs `assertTrustedPin` itself.
+ */
+export function approvalRefusal(
+  checkpoint: CheckpointPolicy | null,
+): typeof FIRST_USE_PIN | typeof UNTRUSTED_PIN | null {
+  const last = lastCheckpoint(checkpoint);
+  if (!last) return FIRST_USE_PIN;
+  return last.pinned && !trustedPin(checkpoint) ? UNTRUSTED_PIN : null;
+}
 const holder = (identity: VaultIdentity | SeedIdentity) =>
   "credentialId" in identity ? identity.credentialId : identity.recipientId;
 export function identityGuard<Identity extends VaultIdentity | SeedIdentity>(
@@ -348,11 +393,24 @@ export async function verifyHeader(
   opened: { slotVersion?: SlotVersion; unlocker?: VaultRecipient } = {},
 ): Promise<VerifiedVault> {
   const { manifest, metadata } = await readVerifiedVaultRoot(key, did, header);
-  if (checkpoint && !matchesCheckpoint(manifest, checkpoint))
-    throw new Error("Vault rollback or key loss detected");
+  const last = lastCheckpoint(checkpoint);
+  if (checkpoint && !matchesCheckpoint(manifest, checkpoint)) {
+    if (!last || last.vault === manifest.vault)
+      throw new Error("Vault rollback or key loss detected");
+    // Clearing the pin is advised only for a vault this passkey provably made; anything else may be planted.
+    throw new Error(
+      opened.unlocker &&
+        (await signedBy(
+          metadata,
+          { did, vault: manifest.vault, epoch: manifest.epoch },
+          opened.unlocker,
+        ))
+        ? VAULT_STARTED_OVER
+        : VAULT_REPLACED,
+    );
+  }
   if (opened.slotVersion === 3 && !("version" in metadata))
     throw new Error(UNTRUSTED_ACCESS);
-  const last = lastCheckpoint(checkpoint);
   const pinned = await acceptAccess(
     metadata,
     { did, vault: manifest.vault, epoch: manifest.epoch },
@@ -658,6 +716,103 @@ function ownMigration(
     metadata.statement.signer === signer.id &&
     metadata.recipients.length === 1 &&
     listedSelf(metadata, signer)?.signPublicKey === signer.signPublicKey
+  );
+}
+/**
+ * The statement kinds this passkey signs only from a pin it created or was
+ * handed, or over a key it made listing only what such a pin vouched for or
+ * itself. Every signing site, as of this release:
+ * - `create`: `unlockVault` with no vault yet, over a new key. Trusted.
+ * - `change`: `addVaultRecipient` and `changeVaultAccess`, behind
+ *   `assertTrustedPin` (a removal also re-keys); `recoverWithKey`'s re-key,
+ *   over a new key keeping only recipients a trusted pin knew, or none; and
+ *   the reset (`changeVaultAccess` with `reset`), over a new key listing this
+ *   passkey alone. `recoverWithSeed` signs as the recovery admin, never as
+ *   this passkey. Trusted.
+ * - `migrate`: `migratedState`, which a fresh browser signs over whatever key
+ *   an unsigned root carried, possibly a planter's, and keeps first use for.
+ *   Trusting it would turn that first use into `created` on the next unlock.
+ *   Not trusted.
+ * - `upgrade`: today only from a trusted pin, but releases bd036f3 through
+ *   c874cec (2026-10-27, before 090e682 told first-use pins apart) upgraded
+ *   this passkey's legacy entry in any signed root a fresh browser opened.
+ *   It is a legacy passkey's one-time step, so leaving it out costs almost
+ *   nothing. Not trusted.
+ * - `recover`: signed until 1356f9e, when a recovery's passkey wasn't a pinned
+ *   admin; no longer. Not trusted.
+ */
+const SELF_TRUSTED: readonly StatementKind[] = ["create", "change"];
+/**
+ * Whether `state` is a statement the very passkey unlocking it signed, which
+ * gives a browser that lost its pin (to cleared or evicted storage, or a new
+ * browser) the trust its own browsers earned. Only this passkey's admin key,
+ * derived from its PRF, can produce that signature, so neither Flow ID nor the
+ * PDS can forge it, and a root anyone else signed stays first use. It applies
+ * only to a signed root this passkey's own slot opened, while this browser
+ * holds no created or handed pin and no reset is pending, and nothing is
+ * written. In a vault with one admin every statement is that admin's; with
+ * several, a browser recovers when the latest change was its own.
+ *
+ * A browser with no memory can't detect rollback: Flow ID or the PDS may serve
+ * an older statement this passkey signed. That matters only together with the
+ * keys of a recipient removed since, and a removal re-keys, so the old epoch's
+ * key is what that recipient holds; a browser that kept the newer pin still
+ * refuses the older statement and any change signed from it.
+ *
+ * One older statement is worse than stale. Releases bd036f3 through c874cec
+ * also signed a `change` in a v1 recovery from whatever pin the browser held,
+ * first use included, listing every recipient the root named.
+ * `WRITE_SIGNED_ACCESS`, off until 1356f9e, didn't stop it: it gated only
+ * `create`, `migrate` and an unsigned recovery, and that path ran only over
+ * a signed root. No honest client wrote one before 1356f9e, so such a
+ * `change` exists only if a signed root was planted for this vault, this
+ * passkey's browser opened it on one of those releases, and its owner then
+ * recovered there with a v1 file whose key opens that root: one exported from
+ * it, or a key the planter held. A tab still running one of those releases
+ * can make one today, through the same recovery.
+ */
+export async function selfSigned(
+  state: VerifiedVault,
+  did: string,
+  checkpoint: CheckpointPolicy | null,
+  self: VaultRecipient,
+): Promise<boolean> {
+  if (
+    state.trust !== "tofu" ||
+    !state.pinned ||
+    (checkpoint && "resetCandidates" in checkpoint)
+  )
+    return false;
+  return signedBy(
+    state.access.metadata,
+    { did, vault: state.vault, epoch: state.epoch },
+    self,
+  );
+}
+/**
+ * Whether `metadata` is a `create` or `change` that `self` signed, listing
+ * itself as an admin under its own signing key. Only that passkey's
+ * PRF-derived admin key can produce one.
+ */
+async function signedBy(
+  metadata: RootMetadata,
+  context: AccessContext,
+  self: VaultRecipient,
+): Promise<boolean> {
+  if (!("version" in metadata)) return false;
+  const listed = listedSelf(metadata, self);
+  if (
+    !SELF_TRUSTED.includes(metadata.statement.kind) ||
+    metadata.statement.signer !== self.id ||
+    listed?.role !== "admin" ||
+    !self.signPublicKey ||
+    listed.signPublicKey !== self.signPublicKey
+  )
+    return false;
+  // Verified here, not through the pin: a pin of this very statement skips the signature check.
+  return acceptAccess(metadata, context, null).then(
+    () => true,
+    () => false,
   );
 }
 /**
@@ -1123,6 +1278,17 @@ export class LinkCleanupError extends Error {
     super("Device approval not undone");
   }
 }
+export const LINK_UNCONFIRMED = "Device link not confirmed";
+/**
+ * The change listing the recipient went out and its answer never came, and
+ * reading the vault back failed too, so NOTE can't tell whether it landed. The
+ * approval stays: undoing it could leave a listed device without a token.
+ */
+export class LinkUnconfirmedError extends Error {
+  constructor(options?: ErrorOptions) {
+    super(LINK_UNCONFIRMED, options);
+  }
+}
 /** The change listing the recipient was published, so it stays approved; only this browser's own follow-up failed. */
 export class LinkedWithCleanupError extends Error {
   readonly deviceId: string | undefined;
@@ -1228,6 +1394,32 @@ export async function anchoredPasskey(
   )
     throw new Error(UNANCHORED_PASSKEY);
 }
+/**
+ * Whether the vault lists `recipient` now, read back after a publish whose
+ * put may have landed. It is verified against `replaced`, the statement the
+ * change was signed over (after an upgrade, the upgraded one), which accepts
+ * that statement and the change alike, and nothing an admin it doesn't pin
+ * signed. Undefined when it can't be read or verified, so nobody can tell.
+ */
+async function listedAfterLostAnswer(
+  port: Pick<UnlockPort, "readHeader">,
+  key: Uint8Array,
+  did: string,
+  recipient: VaultRecipient,
+  self: RecipientRef,
+  replaced: SavedCheckpoint,
+  guard: () => void,
+): Promise<boolean | undefined> {
+  try {
+    const remote = await readRemoteHeader(port, guard);
+    if (!remote) return false;
+    const read = await verifyHeader(key, did, remote.header, self, replaced);
+    guard();
+    return listsRecipient(read.access.metadata, recipient);
+  } catch {
+    return undefined;
+  }
+}
 /** Retries a revoke a few times; a lingering approval is worse than a slow one. */
 async function undoApproval(
   link: NonNullable<RecipientRequest["link"]>,
@@ -1252,8 +1444,10 @@ async function undoApproval(
  * these keys, and a
  * passkey's own assertion must verify against Flow ID's list for this
  * account (`anchoredPasskey`). A device is approved at Flow ID only after
- * confirmation, is revoked again if the publish fails, and gets its pin
- * through the change, sealed under its secret (`sealLinkHandoff`).
+ * confirmation and gets its pin through the change, sealed under its secret
+ * (`sealLinkHandoff`). A failed publish revokes it again only once that
+ * provably didn't list it: the put never left or was refused, or reading the
+ * vault back shows it unlisted (`listedAfterLostAnswer`).
  */
 export async function addVaultRecipient(
   port: UnlockPort,
@@ -1380,14 +1574,31 @@ export async function addVaultRecipient(
       : added;
     guard();
     let deviceId: string | undefined;
+    let mayHaveLanded = false;
     try {
       deviceId = await link?.approve();
       guard();
-      await port.publish(key, state, cid, "root");
+      await port.publish(key, state, cid, "root", () => {
+        mayHaveLanded = true;
+      });
     } catch (error) {
+      if (!link) throw error;
+      const listed = mayHaveLanded
+        ? await listedAfterLostAnswer(
+            port,
+            key,
+            did,
+            recipient,
+            refOf(signer),
+            savedCheckpoint(base),
+            guard,
+          )
+        : false;
+      if (listed === undefined)
+        throw new LinkUnconfirmedError({ cause: error });
+      if (listed) throw new LinkedWithCleanupError(deviceId);
       // Flow ID may have committed an approval whose answer never arrived, so a failed approve is undone by recipient too.
-      if (link)
-        await undoApproval(link, { deviceId, recipientId: recipient.id });
+      await undoApproval(link, { deviceId, recipientId: recipient.id });
       throw error;
     }
     // The vault lists the recipient now; undoing its approval would leave a listed device without a token.
@@ -1478,7 +1689,14 @@ export async function openSession<Identity>(
   try {
     for (const entry of entries) {
       const { remote, blobs } = snapshotRemote(entry);
-      await session.applyRemote(remote, blobs);
+      // An item this client can't read (a newer client's) is the sync's to set aside on every sync (`validateRemote`); seeding skips it rather than failing a change that already landed.
+      if (
+        await session.validateRemote(remote, blobs).then(
+          () => true,
+          () => false,
+        )
+      )
+        await session.applyRemote(remote, blobs);
     }
     guard();
     const result: UnlockResult = {
@@ -1492,6 +1710,11 @@ export async function openSession<Identity>(
     throw error;
   }
 }
+/** Whether this passkey, with no slot in the root, is an admin `pin` names: removed, or its root replaced, rather than never listed. */
+const removedAdmin = async (
+  signer: VaultRecipient,
+  pin: PinnedAccess | null | undefined,
+) => !!pin && (await isPinnedAdmin(signer, pin));
 /** `signAccess` decides only whether an unsigned vault gains signed access; see `WRITE_SIGNED_ACCESS`. */
 export async function unlockVault(
   port: UnlockPort,
@@ -1501,23 +1724,38 @@ export async function unlockVault(
   let key: Uint8Array | undefined;
   let prf: Uint8Array | undefined;
   let admin: AccessSigner | undefined;
+  /** A reset's write landed, so the old notepad is gone whatever fails next. */
+  let replaced = false;
   const input = await v2PrfInput();
   try {
-    if (options.resetLegacy && (options.setup || options.recovery))
+    if (
+      [
+        options.resetLegacy,
+        options.startOver,
+        options.setup || options.recovery,
+      ].filter(Boolean).length > 1
+    )
       throw new Error("Choose either reset, setup or recovery");
     const current = port.current();
     if (!current?.credentialId) throw new Error("Connected passkey required");
     const identity = { ...current };
     const guard = identityGuard(port, identity);
     await requireAuthorizedPds(port, identity.did, guard);
-    const reset = options.resetLegacy
-      ? await port.prepareLegacyReset?.()
+    const startOver = options.startOver
+      ? await port.prepareStartOver?.(options.startOver.cid)
       : undefined;
+    const reset =
+      startOver ??
+      (options.resetLegacy ? await port.prepareLegacyReset?.() : undefined);
     guard();
-    if (options.resetLegacy && !reset)
-      throw new Error("Legacy reset unavailable");
+    if ((options.resetLegacy || options.startOver) && !reset)
+      throw new Error("Reset unavailable");
     const remote = reset ? null : await readRemoteHeader(port, guard);
     const checkpoint = reset ? null : await port.checkpoint();
+    // This browser's pin before the start-over replaces it: a passkey it names an admin was removed, not unlisted, and doesn't start over.
+    const startOverPin = startOver
+      ? lastCheckpoint(await port.checkpoint())?.pinned
+      : undefined;
     guard();
     if (!remote && checkpoint)
       throw new Error("Vault rollback or key loss detected");
@@ -1574,6 +1812,25 @@ export async function unlockVault(
     guard();
     const signer = admin.recipient;
     const endorser = signerOf(signer, admin.privateKey);
+    if (startOver) {
+      const opened = await unwrapAccessKey(
+        {
+          accessSalt: startOver.replaces.accessSalt,
+          access: startOver.replaces.access,
+        },
+        prf,
+        identity.credentialId,
+        identity.did,
+      ).catch((error) => {
+        if (error instanceof Error && error.message === NO_ACCESS_SLOT)
+          return null;
+        throw error;
+      });
+      opened?.key.fill(0);
+      if (opened || (await removedAdmin(signer, startOverPin)))
+        throw new UnlockError(START_OVER_LISTED);
+      guard();
+    }
     let state: VerifiedVault;
     let entries: SnapshotEntry[] = [];
     let migrationStuck = false;
@@ -1603,8 +1860,10 @@ export async function unlockVault(
             refOf(signer),
           );
       guard();
-      if (reset) await reset.publish(key, state);
-      else await port.publish(key, state, null);
+      if (reset) {
+        await reset.publish(key, state);
+        replaced = true;
+      } else await port.publish(key, state, null);
       guard();
     } else if (options.recovery?.version === 2) {
       const recovered = await recoverWithSeed(
@@ -1679,17 +1938,14 @@ export async function unlockVault(
         identity.credentialId,
         identity.did,
       ).catch(async (error) => {
+        if (!(error instanceof Error && error.message === NO_ACCESS_SLOT))
+          throw error;
         // A pinned admin's slot gone means it was removed, or the header was replaced by someone who can't sign; neither is retried. A seed device learns it from Flow ID instead.
-        if (
-          error instanceof Error &&
-          error.message === NO_ACCESS_SLOT &&
-          pin &&
-          (await isPinnedAdmin(signer, pin))
-        ) {
+        if (await removedAdmin(signer, pin)) {
           await port.forget?.("removed");
           throw new AccessRemovedError();
         }
-        throw error;
+        throw new NotListedError(remote.cid);
       });
       key = opened.key;
       guard();
@@ -1702,13 +1958,14 @@ export async function unlockVault(
         { slotVersion: opened.version, unlocker: signer },
       );
       guard();
-      const verified: VerifiedVault = ownMigration(
-        read,
-        lastCheckpoint(checkpoint),
-        signer,
-      )
-        ? { ...read, trust: "created" }
-        : read;
+      const verified: VerifiedVault =
+        ownMigration(read, lastCheckpoint(checkpoint), signer) ||
+        // A cached header earns nothing until the PDS confirms it (`verifyKnownDevice`).
+        (!port.cached &&
+          (await selfSigned(read, identity.did, checkpoint, signer)))
+          ? { ...read, trust: "created" }
+          : read;
+      guard();
       const { metadata } = verified.access;
       const context = {
         did: identity.did,
@@ -1775,7 +2032,7 @@ export async function unlockVault(
       migrationStuck ? { ...port, saveCheckpoint: async () => {} } : port,
       identity.did,
       key,
-      state,
+      { ...state, unlockedBy: signer },
       guard,
       endorser,
       endorser ? [endorser] : [],
@@ -1784,6 +2041,12 @@ export async function unlockVault(
     );
     if (migrationStuck) result.notice = MIGRATION_PENDING;
     return result;
+  } catch (error) {
+    if (!replaced) throw error;
+    throw new ResetUnconfirmedError(
+      options.startOver ? START_OVER_UNCONFIRMED : LEGACY_RESET_UNCONFIRMED,
+      { cause: error },
+    );
   } finally {
     key?.fill(0);
     prf?.fill(0);

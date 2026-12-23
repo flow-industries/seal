@@ -74,6 +74,8 @@ export function flowIdAnswered(
   return (
     failure.success &&
     failure.data.code !== "SIGN_IN_REQUIRED" &&
+    // Status 0 is an SDK transport's CONNECTION_LOST: nothing answered.
+    failure.data.status > 0 &&
     failure.data.status < 500 &&
     failure.data.status !== 429
   );

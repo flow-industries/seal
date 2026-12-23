@@ -520,7 +520,8 @@ describe("signed access", () => {
     expect(f.checkpoint()).toEqual(checkpointOf(change));
     f.setCheckpoint({ vault: f.state.vault, epoch: 1 });
     (await unlockVault(f.port)).runtime.lock();
-    expect(f.checkpoint()).toEqual({ ...checkpointOf(change), trust: "tofu" });
+    // The re-key is this passkey's own change, so a browser that never pinned it trusts it as its own (`selfSigned`).
+    expect(f.checkpoint()).toEqual(checkpointOf(change));
   });
   test("a device seed opens its slot without a PRF and never changes access", async () => {
     const f = await fixture();
