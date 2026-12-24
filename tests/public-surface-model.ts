@@ -30,14 +30,14 @@ export function inspectVaultRecord(value: unknown) {
   const record = object(value);
   keys(record, ["$type", "version", "accessSalt", "access", "root", "blobs"]);
   assert.equal(record.$type, COLLECTION);
-  assert.equal(record.version, 2);
+  assert.equal(record.version, 3);
   base64(record.accessSalt, 32);
   assert(Array.isArray(record.access));
   assert.equal(record.access.length, 16);
   for (const slot of record.access) {
     keys(slot, ["keyId", "wrapped"]);
     base64(slot.keyId, 32);
-    base64(slot.wrapped, 112);
+    base64(slot.wrapped, 1200);
   }
   const root = object(record.root);
   keys(root, ["version", "nonce", "ciphertext"]);

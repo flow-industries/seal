@@ -46,8 +46,7 @@ test("one and five recipients have the same public shape and every publication r
       slot.wrapped,
       sodium.base64_variants.URLSAFE_NO_PADDING,
     );
-    expect(sealed).toHaveLength(112);
-    expect(sealed[31] & 128).toBe(0);
+    expect(sealed).toHaveLength(1200);
   }
   for (let index = 0; index < recipients.length; index++)
     expect(

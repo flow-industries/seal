@@ -61,7 +61,7 @@ async function forge(statement: Forged, at = context) {
   await sodium.ready;
   const nonce = sodium.randombytes_buf(32);
   const salt = sha256(
-    "flow-note/v3/access-salt",
+    "flow-note/v4/access-salt",
     nonce,
     JSON.stringify([
       statement.kind,
@@ -71,8 +71,6 @@ async function forge(statement: Forged, at = context) {
       statement.signer,
       statement.sequence,
       tuples(statement.recipients),
-      null,
-      null,
     ]),
   );
   const header = await createAccessHeader(
@@ -83,7 +81,7 @@ async function forge(statement: Forged, at = context) {
   );
   const accessCommitment = await accessHeaderCommitment(header);
   const message = JSON.stringify([
-    "flow-note/v3/access",
+    "flow-note/v4/access",
     statement.kind,
     at.did,
     at.vault,
@@ -94,7 +92,7 @@ async function forge(statement: Forged, at = context) {
     tuples(statement.recipients),
   ]);
   const metadata: AccessMetadata = {
-    version: 3,
+    version: 4,
     epoch: at.epoch,
     recipients: statement.recipients,
     accessCommitment,
@@ -151,7 +149,7 @@ test("a passkey signs the canonical statement, and the header salt commits to it
   expect(created.header.accessSalt).toBe(
     encode(
       sha256(
-        "flow-note/v3/access-salt",
+        "flow-note/v4/access-salt",
         decode(metadata.statement.nonce),
         JSON.stringify([
           "create",
@@ -161,8 +159,6 @@ test("a passkey signs the canonical statement, and the header salt commits to it
           owner.recipient.id,
           1,
           tuples(metadata.recipients),
-          null,
-          null,
         ]),
       ),
     ),
@@ -175,7 +171,7 @@ test("a passkey signs the canonical statement, and the header salt commits to it
       decode(metadata.statement.signature),
       new TextEncoder().encode(
         JSON.stringify([
-          "flow-note/v3/access",
+          "flow-note/v4/access",
           "create",
           did,
           vault,

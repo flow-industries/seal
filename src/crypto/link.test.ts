@@ -23,6 +23,7 @@ const checkpoint = {
   vault: "8f1b5a0e-4a37-4d9a-9a49-0c2b1c1f0a11",
   epoch: 1,
   pinned: {
+    format: 4,
     statement: "s".repeat(42).concat("A"),
     sequence: 2,
     admins: [],
@@ -63,7 +64,7 @@ describe("link handoff", () => {
     const context = { secret: "7K3M9QXZ", did, recipient };
     const handoff = await sealLinkHandoff(context, checkpoint);
     expect(handoff.recipient).toBe(recipient.id);
-    expect(handoff.sealed).toHaveLength(107);
+    expect(handoff.sealed).toHaveLength(1558);
     expect(await verifyLinkHandoff(handoff, seed, context, checkpoint)).toBe(
       true,
     );
@@ -290,7 +291,7 @@ describe("link secret", () => {
         }),
       ),
     ).toBe(
-      '["flow-note/v3/device-authorize","device","box","sign","commitment"]',
+      '["flow-note/v4/device-authorize","device","box","sign","commitment"]',
     );
   });
 });

@@ -34,7 +34,7 @@ export async function recordOver(
   );
   return {
     $type: VAULT_COLLECTION,
-    version: 2,
+    version: 3,
     ...header,
     root,
     blobs: [

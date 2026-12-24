@@ -99,6 +99,7 @@ Only two entry points are supported, and only they follow semver: the root, `@fl
 | Subpath | Holds |
 | --- | --- |
 | `crypto/index`, `crypto/container` | item envelopes, recovery files, the padded container and its journal |
+| `crypto/sealed-box` | boxes sealed to one recipient with X-Wing |
 | `crypto/slots`, `crypto/access` | access slots, recipients, signed access statements and pins |
 | `crypto/authorship`, `crypto/link` | entry signatures and run policy, device linking |
 | `note/*` | NOTE's server as a browser and a device use it, and public reads from the PDS |
@@ -113,6 +114,7 @@ For example, `import { createSession } from "@flow-industries/seal/internal/vaul
 
 - **Encryption.** Each item is sealed under the vault key with XChaCha20-Poly1305, bound to its account, vault, epoch, id and revision. The container encrypts each publication with AES-256-GCM in whole 4 MiB chunks, so a PDS reader sees when the vault changed and its size class, not its contents.
 - **Access.** The vault key sits in fixed access slots sealed to each recipient: a passkey (through its PRF), a linked device or agent seed, or a recovery file. Only an admin, a passkey or the recovery file, can sign a statement that changes who has access.
+- **Quantum computers.** Slots and the link handoff are sealed with X-Wing, which combines X25519 with ML-KEM-768, so a copy of a vault kept today stays closed to a quantum computer later, and to a flaw in either one. The ciphers and hashes are 256-bit and symmetric. Signatures (access, authorship, device proof) are still Ed25519. Forging one later opens nothing already written. But whoever could forge an admin’s signature, had access once, and has the host’s help could move the vault to a key of their own and read what is written after that.
 - **Pins.** Every client pins the admin set it last accepted and refuses any statement that set didn't sign. A linked device never trusts on first use: it starts from the pin its approving admin sealed to it, under a key derived from the pairing code.
 - **Linking.** The device sends NOTE's server only its public keys, an Argon2id commitment to a fresh pairing code of eight Crockford base32 characters (shown as `XXXX XXXX`, and never one a user code types as, since the server issues those), and a signature proving it holds its key. The server never sees the code. The device refuses a link that takes longer than ten minutes on its own clock, and builds the link page itself from the user code rather than open an address the server chose.
 - **NOTE's server.** It never receives a key, a seed or plaintext. It refuses a device's write that changes an access slot, and nothing it signs or issues is ever key material.
@@ -129,7 +131,9 @@ Production vaults depend on these bytes, so they never change in place:
 - every `flow-note/…` domain-separation string, salt derivation and signing message;
 - recipient-id derivation and the number of access slots.
 
-A new format gets a new version, and its reader ships before any writer. `tests/note-written-vault.test.ts` opens a vault written by NOTE's own code before this package existed, and the container tests carry further golden vectors. A change that breaks any of them is a format change, never a test to update.
+A new format gets a new version, and its reader ships before any writer. `tests/golden-vault.test.ts` opens a vault kept byte for byte since the current format began, and the container tests carry further golden vectors. A change that breaks any of them is a format change, never a test to update.
+
+0.6.0 was such a change: access slots moved to X-Wing and the vault record to `version: 3`. Nothing reads a `version: 2` record any more. Reading one throws `VaultOutdatedError`, which names the record so that a new vault can replace it. A device that pinned the current format throws `VaultRolledBackError` instead, since its host went back.
 
 The link code (the device secret, with its goldens in the same files) is not a vault format: no vault stores it, and a handoff sealed under it is read only within its link's ten-minute window. Its format may change only in a new minor version that says so, as 0.2.0 did when it went from twelve digits to eight symbols, and 0.3.0 when it replaced `LinkPrompt.verificationUri` with `linkPage`, which the device builds itself. Outside such a version, a broken link-code golden means the change is wrong, like any other.
 

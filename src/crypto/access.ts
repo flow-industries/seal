@@ -1,5 +1,6 @@
 import sodium from "libsodium-wrappers-sumo";
 import { z } from "zod";
+import { boxKeyPair, openBox } from "./sealed-box.ts";
 import {
   ACCESS_SLOTS,
   type AccessHeader,
@@ -8,6 +9,7 @@ import {
   createAccessRecipient,
   deriveSeed,
   encoded32,
+  encodedBoxKey,
   openAccessSlot,
   passkeySeed,
 } from "./slots.ts";
@@ -22,12 +24,14 @@ const roles = {
   agent: "agent",
 } as const;
 export type RecipientKind = keyof typeof roles;
+/** The version of the access metadata, and of the pins taken from it. */
+export const ACCESS_FORMAT = 4;
 export const vaultRecipientSchema = z
   .object({
     id: encoded32,
     kind: z.enum(["passkey", "recovery", "device", "agent"]),
     role: z.enum(["admin", "writer", "agent"]),
-    boxPublicKey: encoded32,
+    boxPublicKey: encodedBoxKey,
     signPublicKey: encoded32,
     label: z.string().min(1).max(64).optional(),
   })
@@ -49,7 +53,7 @@ export type StatementKind = z.infer<typeof statementKind>;
 export const linkHandoffSchema = z
   .object({
     recipient: encoded32,
-    sealed: z.string().regex(/^[A-Za-z0-9_-]{107}$/),
+    sealed: z.string().regex(/^[A-Za-z0-9_-]{1558}$/),
     /** How the approving browser came to trust the pin it hands over; the device inherits it, and the sealed tag binds it. */
     trust: z.enum(["handed", "tofu"]),
   })
@@ -57,7 +61,7 @@ export const linkHandoffSchema = z
 export type LinkHandoff = z.infer<typeof linkHandoffSchema>;
 export const accessMetadataSchema = z
   .object({
-    version: z.literal(3),
+    version: z.literal(ACCESS_FORMAT),
     epoch: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
     recipients: z.array(vaultRecipientSchema).min(1).max(32),
     accessCommitment: z.string().length(43),
@@ -83,9 +87,12 @@ export type AccessMetadata = z.infer<typeof accessMetadataSchema>;
  * Digests only, so a device's checkpoint holds no root metadata in the clear:
  * the accepted statement, its sequence, the admins able to sign the next one,
  * and every recipient, so recovery can tell which entries it already trusted.
+ * `format` is the metadata's version. A pin without it is from a format nothing
+ * reads any more, so it can't show that a vault in that format is a rollback.
  */
 export const pinnedAccessSchema = z
   .object({
+    format: z.literal(ACCESS_FORMAT),
     statement: encoded32,
     sequence: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
     admins: z.array(encoded32).max(32),
@@ -184,11 +191,11 @@ async function seedPair(seed: Uint8Array, purpose: "box" | "sign") {
   const derived = await deriveSeed(
     seed,
     new Uint8Array(32),
-    `flow-note/v3/${purpose}`,
+    purpose === "box" ? "flow-note/v4/box" : "flow-note/v3/sign",
   );
   try {
     return purpose === "box"
-      ? sodium.crypto_box_seed_keypair(derived)
+      ? boxKeyPair(derived)
       : sodium.crypto_sign_seed_keypair(derived);
   } finally {
     sodium.memzero(derived);
@@ -257,9 +264,7 @@ export async function openSealedToSeed(
 ): Promise<Uint8Array | null> {
   const pair = await seedPair(seed, "box");
   try {
-    return sodium.crypto_box_seal_open(sealed, pair.publicKey, pair.privateKey);
-  } catch {
-    return null;
+    return openBox(sealed, pair.privateKey);
   } finally {
     sodium.memzero(pair.privateKey);
   }
@@ -273,7 +278,7 @@ export async function openWithSeed(
 ): Promise<Uint8Array> {
   const pair = await seedPair(seed, "box");
   try {
-    return await openAccessSlot(header, pair, did);
+    return await openAccessSlot(header, pair.privateKey, did);
   } finally {
     sodium.memzero(pair.privateKey);
   }
@@ -294,11 +299,6 @@ function tuples(recipients: readonly VaultRecipient[]) {
     recipient.label ?? null,
   ]);
 }
-/**
- * Two places the frozen encodings below keep for a proof no statement carries
- * any more. They stay null, so every signed vault still verifies.
- */
-const RETIRED_BINDING = [null, null] as const;
 interface StatementFields {
   kind: StatementKind;
   signer: string;
@@ -313,8 +313,7 @@ interface StatementFields {
  * This salt and `statementMessage` (with the `tuples` both encode) are frozen:
  * signed vaults exist. Every reader recomputes them, recovery included, so a
  * changed format would strand them beyond even their recovery file. A new
- * format takes a new prefix (`flow-note/v4/...`), and readers keep accepting
- * this one.
+ * format takes a new prefix (`flow-note/v5/...`).
  */
 async function signedSalt(
   fields: StatementFields,
@@ -322,7 +321,7 @@ async function signedSalt(
   nonce: Uint8Array,
 ): Promise<Uint8Array> {
   return sha256(
-    encoder.encode("flow-note/v3/access-salt"),
+    encoder.encode("flow-note/v4/access-salt"),
     nonce,
     encoder.encode(
       JSON.stringify([
@@ -333,7 +332,6 @@ async function signedSalt(
         fields.signer,
         fields.sequence,
         tuples(fields.recipients),
-        ...RETIRED_BINDING,
       ]),
     ),
   );
@@ -359,7 +357,7 @@ function statementMessage(
 ): Uint8Array {
   return encoder.encode(
     JSON.stringify([
-      "flow-note/v3/access",
+      "flow-note/v4/access",
       fields.kind,
       context.did,
       context.vault,
@@ -382,7 +380,7 @@ function adminDigest(recipient: VaultRecipient): Promise<string> {
 }
 function recipientDigest(recipient: VaultRecipient): Promise<string> {
   return digest(
-    JSON.stringify(["flow-note/v3/recipient", ...tuples([recipient])]),
+    JSON.stringify(["flow-note/v4/recipient", ...tuples([recipient])]),
   );
 }
 /** The pinned statement's sequence, or the root's, whichever is later; a new statement must exceed it. */
@@ -432,7 +430,7 @@ export async function createAccess(
   return {
     header,
     metadata: accessMetadataSchema.parse({
-      version: 3,
+      version: ACCESS_FORMAT,
       epoch: context.epoch,
       recipients,
       accessCommitment,
@@ -499,12 +497,7 @@ export async function acceptAccess(
   const fields = { ...metadata.statement, recipients: metadata.recipients };
   const message = statementMessage(fields, context, metadata.accessCommitment);
   const statement = await digest(
-    JSON.stringify([
-      "flow-note/v3/statement",
-      encode(message),
-      signature,
-      ...RETIRED_BINDING,
-    ]),
+    JSON.stringify(["flow-note/v4/statement", encode(message), signature]),
   );
   if (pinned?.statement === statement) return pinned;
   const author = metadata.recipients.find(
@@ -541,6 +534,7 @@ export async function acceptAccess(
     if (recipient.role === "admin") admins.push(await adminDigest(recipient));
   }
   return pinnedAccessSchema.parse({
+    format: metadata.version,
     statement,
     sequence: metadata.statement.sequence,
     admins,

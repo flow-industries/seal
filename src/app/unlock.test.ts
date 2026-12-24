@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import Dexie from "dexie";
 import { IDBKeyRange, indexedDB } from "fake-indexeddb";
-import golden from "../../tests/fixtures/note-v2-vault.json";
 import {
   encryptedHeader,
   passkeyVault,
@@ -27,7 +26,6 @@ import {
 import {
   readVerifiedVaultRoot,
   type VaultRecord,
-  vaultRecordSchema,
 } from "../sync/vault-transport.ts";
 import { localRuntime } from "./local-runtime.ts";
 import {
@@ -37,8 +35,11 @@ import {
   ResetUnconfirmedError,
   START_OVER_LISTED,
   VaultMissingError,
+  VaultOutdatedError,
+  VaultRolledBackError,
 } from "./runtime.ts";
 import {
+  type Checkpoint,
   type CheckpointPolicy,
   linkedCheckpoint,
   type SeedUnlockPort,
@@ -226,22 +227,6 @@ describe("unlock", () => {
     expect(f.forgotten).toEqual(["removed"]);
     expect(f.checkpoint()).toBeNull();
   });
-  test("a notepad in the format before signed access never opens, whatever this browser pinned", async () => {
-    const f = await fixture();
-    f.signInAs(golden.did);
-    f.connect("golden-first", 7);
-    f.setHeader(vaultRecordSchema.parse(golden.record));
-    for (const checkpoint of [
-      null,
-      { ...savedCheckpoint(f.state), vault: golden.vault },
-    ]) {
-      f.setCheckpoint(checkpoint);
-      await expect(unlockVault(f.port)).rejects.toThrow(
-        "Access context verification failed",
-      );
-    }
-    expect(f.counts().writes).toBe(0);
-  });
   test("unsigned access over the slots it opens is refused: only a key holder's downgrade produces it", async () => {
     const f = await fixture();
     const { header } = f.state.access;
@@ -389,7 +374,7 @@ describe("setting up a notepad", () => {
     );
     const created = await metadataOf(key, written);
     expect(created).toMatchObject({
-      version: 3,
+      version: 4,
       epoch: 1,
       statement: {
         kind: "create",
@@ -514,6 +499,65 @@ describe("starting over", () => {
       unlockVault(f.port, { startOver: { cid: f.cid(), recovery } }),
     ).rejects.toThrow(START_OVER_LISTED);
     expect(f.header()).toBe(theirs);
+    expect(f.counts().writes).toBe(0);
+  });
+  /** The host answers with a record nothing opens any more. */
+  function outdated(f: Awaited<ReturnType<typeof fixture>>): UnlockPort {
+    return {
+      ...f.port,
+      readHeader: async () => {
+        throw new VaultOutdatedError(f.cid());
+      },
+      prepareStartOver: async (cid) => {
+        const plan = await f.port.prepareStartOver?.(cid);
+        if (!plan) throw new Error("No start-over");
+        return { ...plan, replaces: "outdated" };
+      },
+    };
+  }
+  /** The pin of a browser that last opened a notepad before pins named their format. */
+  function pinWithoutFormat(state: VerifiedVault): Checkpoint {
+    const saved = savedCheckpoint(state);
+    Reflect.deleteProperty(saved.pinned, "format");
+    return { ...saved, vault: crypto.randomUUID() };
+  }
+  test("a notepad nobody can open any more is named and replaced, with or without a pin from its own time", async () => {
+    for (const pinned of [false, true]) {
+      const f = await fixture();
+      f.setCheckpoint(pinned ? pinWithoutFormat(f.state) : null);
+      const port = outdated(f);
+      const refused = await unlockVault(port).catch((error) => error);
+      expect(refused).toBeInstanceOf(VaultOutdatedError);
+      const recovery = await recoveryFor();
+      (
+        await unlockVault(port, {
+          startOver: { cid: refused.cid, recovery },
+        })
+      ).runtime.lock();
+      expect(f.checkpoint()).toMatchObject({ vault: recovery.vault, epoch: 1 });
+      expect(f.counts().writes).toBe(1);
+    }
+  });
+  test("a browser that pinned a newer notepad calls such a record a rollback, and replaces nothing", async () => {
+    const f = await fixture();
+    const port = outdated(f);
+    for (const options of [
+      undefined,
+      { startOver: { cid: f.cid(), recovery: await recoveryFor() } },
+    ])
+      await expect(unlockVault(port, options)).rejects.toBeInstanceOf(
+        VaultRolledBackError,
+      );
+    expect(f.counts()).toEqual({ evaluations: 0, writes: 0 });
+  });
+  test("a recovery file of the notepad last opened here can't start the new one", async () => {
+    const f = await fixture();
+    const saved = pinWithoutFormat(f.state);
+    f.setCheckpoint(saved);
+    const recovery = { ...(await recoveryFor()), vault: saved.vault };
+    await expect(
+      unlockVault(outdated(f), { startOver: { cid: f.cid(), recovery } }),
+    ).rejects.toThrow("Recovery belongs to another vault");
     expect(f.counts().writes).toBe(0);
   });
   test("a failure after the new notepad was written says it may already be there", async () => {

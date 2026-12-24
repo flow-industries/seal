@@ -6,7 +6,12 @@ import {
   passkeyVault,
   signedVault,
 } from "../../tests/unlock-fixture.ts";
-import { SYNC_BLOCKED, SYNC_LOCKED, SYNC_PENDING } from "../app/runtime.ts";
+import {
+  SYNC_BLOCKED,
+  SYNC_LOCKED,
+  SYNC_PENDING,
+  VaultOutdatedError,
+} from "../app/runtime.ts";
 import { synchronizedRuntime } from "../app/synchronized-runtime.ts";
 import {
   createSeedRecipient,
@@ -142,6 +147,7 @@ test.each([
   "chunk",
   "size",
   "unreadable",
+  "outdated",
   "rotation",
 ])(
   "a definitive %s failure locks the real runtime and preserves encrypted pending edits",
@@ -179,6 +185,10 @@ test.each([
       if (failure === "unreadable")
         f.rpc.read = async () => {
           throw new NoteError("INVALID_RESPONSE", 502);
+        };
+      if (failure === "outdated")
+        f.rpc.read = async () => {
+          throw new VaultOutdatedError(stored.cid);
         };
       if (failure === "chunk") {
         const bytes = [...f.blobs.values()].at(-1);
@@ -1359,7 +1369,7 @@ test("journal writes by a device token keep the slots byte-identical across jour
     const manifest = await decryptContainerRoot(key, { did }, final.root);
     expect(manifest).toMatchObject({
       version: 3,
-      metadata: { version: 3, statement: { sequence: 3 } },
+      metadata: { version: 4, statement: { sequence: 3 } },
     });
     expect(pds.violations).toEqual([]);
   } finally {

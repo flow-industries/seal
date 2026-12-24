@@ -791,8 +791,8 @@ describe("attacks on linking", () => {
       );
     f.setHeader(await rewrite(stripped));
     expect(await handed(f, seed)).toBeNull();
-    // The last of 107 characters carries 4 bits: A and E decode, B doesn't.
-    for (const last of [link.sealed.at(-1) === "A" ? "E" : "A", "B"]) {
+    // The last of 1,558 characters carries 2 bits: A and Q decode, B doesn't.
+    for (const last of [link.sealed.at(-1) === "A" ? "Q" : "A", "B"]) {
       f.setHeader(
         await rewrite({
           ...stripped,

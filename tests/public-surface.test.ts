@@ -1,7 +1,18 @@
 // biome-ignore-all lint/plugin: Adversarial public-surface qualification must inspect arbitrary encodings and deliberately mutate invalid fixtures.
 import { describe, expect, test } from "bun:test";
-import { passkeyAdmin } from "../src/crypto/access.ts";
-import { CHUNK_BYTES } from "../src/crypto/container.ts";
+import {
+  type AccessMetadata,
+  createSeedRecipient,
+  passkeyAdmin,
+} from "../src/crypto/access.ts";
+import {
+  CHUNK_BYTES,
+  decryptContainerRoot,
+  encryptContainerJournal,
+  MAX_BASE_BYTES,
+  MAX_CHUNKS,
+} from "../src/crypto/container.ts";
+import { ACCESS_SLOTS } from "../src/crypto/slots.ts";
 import { blobCid } from "../src/note/vault.ts";
 import { sealedContainer } from "./container-fixture.ts";
 import {
@@ -58,7 +69,7 @@ async function fixture(
   return {
     record: {
       $type: "industries.flow.note.vault",
-      version: 2,
+      version: 3,
       ...access.header,
       root: sealed.root,
       blobs: cids.map((cid) => ({
@@ -77,12 +88,80 @@ async function fixture(
   };
 }
 
+/** A root naming as many chunks as a vault can have, over a journal of nothing. */
+async function largestRoot(
+  context: { did: string; vault: string; epoch: number },
+  metadata: AccessMetadata,
+) {
+  const digest = () =>
+    Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString(
+      "base64url",
+    );
+  const journal = await encryptContainerJournal(
+    key,
+    context,
+    {
+      generation: digest(),
+      byteLength: MAX_BASE_BYTES,
+      chunkCount: MAX_CHUNKS - 1,
+      chunkHashes: Array.from({ length: MAX_CHUNKS - 1 }, digest),
+    },
+    { plaintext: new Uint8Array(), entries: 0, compactAt: 1024 },
+    metadata,
+  );
+  const manifest = await decryptContainerRoot(key, { did }, journal.root);
+  return { journal, manifest };
+}
+
 describe("public observation regression checks", () => {
   test("one and 100 notes with one and three credentials share the same public shape", async () => {
     const a = await fixture(1, 1);
     const b = await fixture(100, 3);
     assertSameBucketSurface(a, b);
     assertFreshPublication(a.record, b.record);
+  });
+  test("the largest record, with every slot taken and every chunk used, fits what hosts accept", async () => {
+    const recipients = await Promise.all(
+      Array.from({ length: ACCESS_SLOTS - 1 }, (_, index) =>
+        createSeedRecipient(
+          new Uint8Array(32).fill(index + 1),
+          "device",
+          "é".repeat(64),
+        ),
+      ),
+    );
+    const admin = await passkeyAdmin(key, "credential", did);
+    const context = { did, vault: crypto.randomUUID(), epoch: 1 };
+    const { access } = await signedVault(
+      key,
+      context,
+      [admin.recipient, ...recipients],
+      admin,
+    );
+    const metadata: AccessMetadata = {
+      ...access.metadata,
+      link: {
+        recipient: admin.recipient.id,
+        sealed: "A".repeat(1558),
+        trust: "handed",
+      },
+    };
+    const { journal, manifest } = await largestRoot(context, metadata);
+    expect(manifest.metadata).toEqual(metadata);
+    const record = {
+      $type: "industries.flow.note.vault",
+      version: 3,
+      ...access.header,
+      root: journal.root,
+      blobs: Array.from({ length: MAX_CHUNKS }, (_, index) => ({
+        $type: "blob",
+        ref: { $link: `b${"a".repeat(55)}${String(index).padStart(3, "0")}` },
+        mimeType: "application/octet-stream",
+        size: CHUNK_BYTES,
+      })),
+    };
+    // The reference PDS refuses a JSON body over 150 KiB, and the put adds about 400 bytes around the record.
+    expect(JSON.stringify(record).length).toBeLessThan(150 * 1024 - 1024);
   });
   test("rejects extra fields, extra records, v1 collections, off-size blobs and duplicate chunks", async () => {
     const original = await fixture(1, 1);

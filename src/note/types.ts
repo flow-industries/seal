@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { encoded32 } from "../crypto/slots.ts";
+import { encoded32, encodedBoxKey } from "../crypto/slots.ts";
 
 /** Where NOTE runs, unless a caller names its own. */
 export const NOTE_HOST = "https://note.flow.talk";
@@ -142,7 +142,7 @@ export const pendingDeviceSchema = z.object({
   kind: deviceKindSchema,
   label: z.string().min(1).max(64),
   recipientId: encoded32,
-  boxPublicKey: encoded32,
+  boxPublicKey: encodedBoxKey,
   signPublicKey: encoded32,
   commitment: encoded32,
   requestedAt: instant,

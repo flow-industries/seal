@@ -1,15 +1,19 @@
 import sodium from "libsodium-wrappers-sumo";
 import { z } from "zod";
+import { type BoxKeyPair, boxKeyPair, openBox, sealBox } from "./sealed-box.ts";
 
 const encoder = new TextEncoder();
 export const encoded32 = z
   .string()
   .regex(/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/);
-const encoded112 = z.string().regex(/^[A-Za-z0-9_-]{149}[AQgw]$/);
+/** A recipient's X-Wing public key: 1,216 bytes. */
+export const encodedBoxKey = z.string().regex(/^[A-Za-z0-9_-]{1621}[AQgw]$/);
+/** A sealed 64-byte slot payload: 1,200 bytes, which end on a whole character. */
+const encodedSlot = z.string().regex(/^[A-Za-z0-9_-]{1600}$/);
 /** Every header holds this many slots, so it never shows how many can open it. */
 export const ACCESS_SLOTS = 16;
 export const accessSlotSchema = z
-  .object({ keyId: encoded32, wrapped: encoded112 })
+  .object({ keyId: encoded32, wrapped: encodedSlot })
   .strict();
 export const accessSlotsSchema = z.array(accessSlotSchema).length(ACCESS_SLOTS);
 export const accessHeaderSchema = z
@@ -102,15 +106,15 @@ async function recipientKeyPair(
   prf: Uint8Array,
   credentialId: string,
   did: string,
-) {
+): Promise<BoxKeyPair> {
   const seed = await passkeySeed(
     prf,
     credentialId,
     did,
-    "flow-note/v2/access-recipient",
+    "flow-note/v4/access-recipient",
   );
   try {
-    return sodium.crypto_box_seed_keypair(seed);
+    return boxKeyPair(seed);
   } finally {
     sodium.memzero(seed);
   }
@@ -138,7 +142,7 @@ function contextDigest(
   keyId: string,
 ): Promise<Uint8Array> {
   return digest(
-    JSON.stringify(["flow-note/v3/access-wrap", did, accessSalt, keyId]),
+    JSON.stringify(["flow-note/v4/access-wrap", did, accessSalt, keyId]),
   );
 }
 
@@ -156,7 +160,11 @@ export async function createAccessHeader(
   await sodium.ready;
   checkDid(did);
   if (key.length !== 32) throw new Error("Invalid vault key");
-  const checked = z.array(encoded32).min(1).max(ACCESS_SLOTS).parse(publicKeys);
+  const checked = z
+    .array(encodedBoxKey)
+    .min(1)
+    .max(ACCESS_SLOTS)
+    .parse(publicKeys);
   if (new Set(checked).size !== checked.length)
     throw new Error("Duplicate access recipient");
   const accessSalt = encode(signedSalt);
@@ -169,20 +177,18 @@ export async function createAccessHeader(
     try {
       access.push({
         keyId,
-        wrapped: encode(sodium.crypto_box_seal(payload, decode(publicKey))),
+        wrapped: encode(sealBox(payload, decode(publicKey))),
       });
     } finally {
       sodium.memzero(payload);
     }
   }
   while (access.length < ACCESS_SLOTS) {
-    const dummy = sodium.crypto_box_keypair();
+    const dummy = sodium.crypto_kem_xwing_keypair();
     try {
       access.push({
         keyId: encode(sodium.randombytes_buf(32)),
-        wrapped: encode(
-          sodium.crypto_box_seal(sodium.randombytes_buf(64), dummy.publicKey),
-        ),
+        wrapped: encode(sealBox(sodium.randombytes_buf(64), dummy.publicKey)),
       });
     } finally {
       sodium.memzero(dummy.privateKey);
@@ -204,7 +210,7 @@ export async function unwrapAccessKey(
 ): Promise<Uint8Array> {
   const pair = await recipientKeyPair(prf, credentialId, did);
   try {
-    return await openAccessSlot(header, pair, did);
+    return await openAccessSlot(header, pair.privateKey, did);
   } finally {
     sodium.memzero(pair.privateKey);
   }
@@ -212,26 +218,18 @@ export async function unwrapAccessKey(
 
 /** No slot in the header is sealed to the caller's key. */
 export const NO_ACCESS_SLOT = "This credential cannot unlock the vault";
-/** Opens the slot sealed to `pair`; the caller keeps ownership of the private key. */
+/** Opens the slot sealed to `privateKey`, which the caller still owns and wipes. */
 export async function openAccessSlot(
   header: AccessHeader,
-  pair: { publicKey: Uint8Array; privateKey: Uint8Array },
+  privateKey: Uint8Array,
   did: string,
 ): Promise<Uint8Array> {
   await sodium.ready;
   checkDid(did);
   const checked = accessHeaderSchema.parse(header);
   for (const slot of checked.access) {
-    let payload: Uint8Array;
-    try {
-      payload = sodium.crypto_box_seal_open(
-        decode(slot.wrapped),
-        pair.publicKey,
-        pair.privateKey,
-      );
-    } catch {
-      continue;
-    }
+    const payload = openBox(decode(slot.wrapped), privateKey);
+    if (!payload) continue;
     try {
       if (
         payload.length !== 64 ||
@@ -258,7 +256,7 @@ export async function accessHeaderCommitment(
   return encode(
     await digest(
       JSON.stringify([
-        "flow-note/v2/access-header",
+        "flow-note/v4/access-header",
         checked.accessSalt,
         checked.access.map(({ keyId, wrapped }) => [keyId, wrapped]),
       ]),

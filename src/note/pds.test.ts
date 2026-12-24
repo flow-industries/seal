@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import outdated from "../../tests/fixtures/outdated-vault.json";
 import { encryptedHeader, passkeyVault } from "../../tests/unlock-fixture.ts";
+import { VaultOutdatedError } from "../app/runtime.ts";
 import { CHUNK_BYTES, type JsonValue } from "../crypto/container.ts";
 import { type PdsOptions, publicVault, resolvePds } from "./pds.ts";
 import { NoteError, type NoteFetch, vaultUri } from "./types.ts";
@@ -193,6 +195,21 @@ describe("reading the vault from the account's host", () => {
       {},
     ])
       expect(await failure(read(body))).toEqual(["INVALID_RESPONSE", 502]);
+  });
+
+  test("a vault from before X-Wing slots is named by its CID, so it can be replaced, and only for this account", async () => {
+    const { record: value } = outdated;
+    const read = (uri: string) =>
+      vault({
+        [getRecord]: () => Response.json({ uri, cid: "cid-old", value }),
+      }).read();
+    const error = await read(vaultUri(did)).catch((cause) => cause);
+    expect(error).toBeInstanceOf(VaultOutdatedError);
+    expect(error).toMatchObject({ cid: "cid-old" });
+    expect(await failure(read(vaultUri("did:plc:someoneelse")))).toEqual([
+      "INVALID_RESPONSE",
+      502,
+    ]);
   });
 
   test("a file is one whole chunk or nothing", async () => {

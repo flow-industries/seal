@@ -5,6 +5,7 @@ import {
   type PinnedAccess,
   type RecipientRef,
 } from "./access.ts";
+import { sealBox } from "./sealed-box.ts";
 import { deriveSeed } from "./slots.ts";
 
 const encoder = new TextEncoder();
@@ -114,7 +115,7 @@ async function commitmentHash(
   const salt = await sha256(
     encoder.encode(
       JSON.stringify([
-        "flow-note/v3/link-commitment",
+        "flow-note/v4/link-commitment",
         sodium.to_base64(nonce, sodium.base64_variants.URLSAFE_NO_PADDING),
         request.kind,
         request.label,
@@ -196,7 +197,7 @@ export function deviceAuthorizeMessage(request: {
 }): Uint8Array {
   return encoder.encode(
     JSON.stringify([
-      "flow-note/v3/device-authorize",
+      "flow-note/v4/device-authorize",
       request.kind,
       request.boxPublicKey,
       request.signPublicKey,
@@ -273,7 +274,7 @@ export async function sealLinkHandoff(
       recipient: context.recipient.id,
       trust: checkpoint.trust,
       sealed: sodium.to_base64(
-        sodium.crypto_box_seal(tag, decode(context.recipient.boxPublicKey)),
+        sealBox(tag, decode(context.recipient.boxPublicKey)),
         sodium.base64_variants.URLSAFE_NO_PADDING,
       ),
     };

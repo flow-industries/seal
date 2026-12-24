@@ -1,6 +1,8 @@
 import { z } from "zod";
+import { VaultOutdatedError } from "../app/runtime.ts";
 import { CHUNK_BYTES } from "../crypto/container.ts";
 import {
+  outdatedVaultSchema,
   type StoredVault,
   storedVaultSchema,
   type VaultReader,
@@ -139,6 +141,9 @@ export function publicVault(
         within(READ_TIMEOUT_MS, signal),
       );
       if (answer.response.ok) {
+        const outdated = parsed(answer.bytes, outdatedVaultSchema);
+        if (outdated?.uri === vaultUri(did))
+          throw new VaultOutdatedError(outdated.cid);
         const stored = answered(answer, storedVaultSchema);
         if (stored.uri !== vaultUri(did))
           throw new NoteError("INVALID_RESPONSE", 502);

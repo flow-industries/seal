@@ -73,7 +73,7 @@ async function statementOverHeader(
     r.label ?? null,
   ]);
   const message = JSON.stringify([
-    "flow-note/v3/access",
+    "flow-note/v4/access",
     "change",
     context.did,
     context.vault,
@@ -84,7 +84,7 @@ async function statementOverHeader(
     tuples,
   ]);
   return {
-    version: 3,
+    version: 4,
     epoch: context.epoch,
     recipients: sorted,
     accessCommitment,

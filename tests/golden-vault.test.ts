@@ -11,7 +11,6 @@ import {
 } from "../src/app/unlock.ts";
 import {
   acceptAccess,
-  accessMetadataSchema,
   createSeedRecipient,
   openSealedToSeed,
   openWithSeed,
@@ -26,7 +25,6 @@ import {
   deviceAuthorizeMessage,
   linkCommitment,
   matchesLinkCommitment,
-  sealLinkHandoff,
   typedPairingCode,
 } from "../src/crypto/link.ts";
 import { deriveSeed, prfInput, unwrapAccessKey } from "../src/crypto/slots.ts";
@@ -44,23 +42,25 @@ import {
 import { createSession } from "../src/vault/session.ts";
 import { revisionDigest } from "../src/vault/storage.ts";
 import { sealedBase } from "./container-fixture.ts";
-import golden from "./fixtures/note-v3-vault.json" with { type: "json" };
+import golden from "./fixtures/golden-vault.json" with { type: "json" };
 
-// Written by NOTE's own code before this package existed (`note-v3-vault.json`):
-// a passkey admin's vault with a device linked through the browser, and notes
-// the admin, the device and nobody signed. Production vaults look like this,
-// so every check here reads it exactly as it was written.
+// A passkey admin's vault with a device linked through the browser, and notes
+// the admin, the device and nobody signed, written once when access slots moved
+// to X-Wing (0.6.0). Its entries are older: NOTE's own code wrote them before
+// this package existed. Production vaults look like this, so every check here
+// reads it exactly as it was written.
 //
 // Every `flow-note/…` domain string in `src/` is frozen, and this file alone
-// fails when any one of the 21 changes:
+// fails when any one of the 23 changes:
 // - crypto/index: `v1`;
 // - crypto/container: `v2`, twice;
-// - crypto/slots: `v2/prf`, `v2/access-recipient`, `v2/access-header`,
-//   `v3/access-wrap`;
-// - crypto/access: `v3/seed-recipient`, `v3/admin-sign`, `v3/${purpose}`,
-//   `v3/access-salt`, `v3/access`, `v3/admin`, `v3/recipient`, `v3/statement`;
+// - crypto/sealed-box: `v4/sealed-box`;
+// - crypto/slots: `v2/prf`, `v4/access-recipient`, `v4/access-header`,
+//   `v4/access-wrap`;
+// - crypto/access: `v3/seed-recipient`, `v3/admin-sign`, `v4/box`, `v3/sign`,
+//   `v4/access-salt`, `v4/access`, `v3/admin`, `v4/recipient`, `v4/statement`;
 // - crypto/authorship: `v3/entry`;
-// - crypto/link: `v3/link-commitment`, `v3/device-authorize`,
+// - crypto/link: `v4/link-commitment`, `v4/device-authorize`,
 //   `v3/link`, twice, and `v3/link-secret-key`.
 Dexie.dependencies.IDBKeyRange = IDBKeyRange;
 afterEach(() => {
@@ -69,7 +69,7 @@ afterEach(() => {
 
 const decode = (value: string) =>
   sodium.from_base64(value, sodium.base64_variants.URLSAFE_NO_PADDING);
-const { did, vault, epoch, credentialId, secret } = golden;
+const { did, vault, epoch, credentialId } = golden;
 const record = vaultRecordSchema.parse(golden.record.value);
 const header = { accessSalt: record.accessSalt, access: record.access };
 const checkpoint = z
@@ -109,21 +109,21 @@ const material = async () => {
   };
 };
 
-test("the device's seed and the admin passkey's PRF both open the vault NOTE wrote", async () => {
+test("the device's seed and the admin passkey's PRF both open the vault", async () => {
   const { key, prf, seed } = await material();
   expect(await openWithSeed(header, seed, did)).toEqual(key);
   expect(await unwrapAccessKey(header, prf, credentialId, did)).toEqual(key);
   const { manifest, metadata } = await readVerifiedVaultRoot(key, did, record);
   expect(manifest).toMatchObject({ vault, epoch });
   await acceptAccess(metadata, { did, vault, epoch }, checkpoint.pinned);
-  // Read afresh, it pins the very digests NOTE pinned.
+  // Read afresh, it pins the very digests pinned when it was written.
   expect(await acceptAccess(metadata, { did, vault, epoch }, null)).toEqual(
     checkpoint.pinned,
   );
 });
 
-/** The link tag as NOTE keyed it, kept apart from `src/` so a changed domain string there fails here. */
-async function linkTagAsNoteKeyed(code: string, recipientId: string) {
+/** The link tag laid out by hand, kept apart from `src/` so a changed domain string there fails here. */
+async function linkTagByHand(code: string, recipientId: string) {
   const derivationSalt = new Uint8Array(
     await crypto.subtle.digest(
       "SHA-256",
@@ -153,25 +153,17 @@ async function linkTagAsNoteKeyed(code: string, recipientId: string) {
   );
 }
 
-test("the handoff NOTE sealed to the device is keyed as seal keys one, and seed unlock accepts the header", async () => {
+test("the device takes its pin from the handoff sealed to it, and seed unlock accepts the header", async () => {
   const { key, seed } = await material();
   const own = await createSeedRecipient(seed, "device");
-  const { metadata } = await readVerifiedVaultRoot(key, did, record);
-  if (!metadata.link) throw new Error("NOTE's vault carries no handoff");
-  expect(await openSealedToSeed(decode(metadata.link.sealed), seed)).toEqual(
-    await linkTagAsNoteKeyed(secret, own.id),
-  );
-  // NOTE sealed this handoff under a twelve-digit code; codes are eight symbols now, and nothing reads the old form.
-  await expect(
-    handedCheckpoint({ header: record }, seed, did, secret),
-  ).rejects.toThrow("Invalid link secret");
   const code = typedPairingCode(golden.pairing);
-  const handoff = await sealLinkHandoff(
-    { secret: code, did, recipient: own },
-    checkpoint,
+  const { metadata } = await readVerifiedVaultRoot(key, did, record);
+  if (!metadata.link) throw new Error("The vault carries no handoff");
+  expect(await openSealedToSeed(decode(metadata.link.sealed), seed)).toEqual(
+    await linkTagByHand(code, own.id),
   );
-  expect(await openSealedToSeed(decode(handoff.sealed), seed)).toEqual(
-    await linkTagAsNoteKeyed(code, own.id),
+  expect(await handedCheckpoint({ header: record }, seed, did, code)).toEqual(
+    checkpoint,
   );
   let saved: Checkpoint | null = null;
   const port: SeedUnlockPort = {
@@ -197,7 +189,7 @@ test("the handoff NOTE sealed to the device is keyed as seal keys one, and seed 
   }
 });
 
-test("keys, recipient ids and the device's link messages derive as NOTE derived them", async () => {
+test("keys, recipient ids and the device's link messages derive as they did when the vault was written", async () => {
   const { prf, seed } = await material();
   expect((await passkeyAdmin(prf, credentialId, did)).recipient).toEqual(
     recipients.admin,
@@ -302,7 +294,7 @@ test("NOTE's entries keep their digests and signers, and run on the linked devic
   }
 });
 
-test("a journal over NOTE's entries seals to the same bytes NOTE's code sealed", async () => {
+test("a journal over NOTE's entries seals to the same bytes as when the vault was written", async () => {
   const { key } = await material();
   const { metadata } = await readVerifiedVaultRoot(key, did, record);
   let counter = 0;
@@ -355,8 +347,6 @@ test("a journal over NOTE's entries seals to the same bytes NOTE's code sealed",
   }
 });
 
-test("the PRF input derives as NOTE derived it, and access an old unsigned vault was upgraded with is refused", async () => {
+test("the PRF input every passkey is asked for never changes", async () => {
   expect(await prfInput()).toEqual(decode(golden.prfInput));
-  const { upgrade } = golden;
-  expect(accessMetadataSchema.safeParse(upgrade.metadata).success).toBe(false);
 });

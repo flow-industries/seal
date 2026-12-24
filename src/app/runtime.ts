@@ -321,6 +321,28 @@ export class NotListedError extends UnlockError {
   }
 }
 /**
+ * The record at `cid` is in a format from before NOTE's encryption was made
+ * safe against quantum computers, and nothing opens it any more. The person
+ * may replace exactly that record (`UnlockOptions.startOver`).
+ */
+export class VaultOutdatedError extends UnlockError {
+  readonly cid: string;
+  constructor(cid: string) {
+    super(
+      "Your notepad was saved with an older kind of encryption that NOTE can’t open any more. Start a new notepad in NOTE to continue.",
+    );
+    this.cid = cid;
+  }
+}
+/** The account holds a record in a format from before the vault this device pinned, so its host went back. */
+export class VaultRolledBackError extends UnlockError {
+  constructor() {
+    super(
+      "Your account returned a copy of your notepad from long before the one this device opened, so NOTE stopped. Keep this device’s copy: it may be the only one left.",
+    );
+  }
+}
+/**
  * A device pinned before the recovery recipient that just signed a change
  * existed can't verify it: its pin has no path to that admin. Linking again
  * hands it the current pin.
