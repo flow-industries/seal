@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { VaultOutdatedError } from "../app/runtime.ts";
 import {
   type AccessMetadata,
   acceptAccess,
@@ -68,7 +69,7 @@ export const vaultBlobSchema = z
 export const vaultRecordSchema = z
   .object({
     $type: z.literal(VAULT_COLLECTION),
-    version: z.literal(2),
+    version: z.literal(3),
     accessSalt: z.string().length(43),
     access: accessSlotsSchema,
     root: z
@@ -85,12 +86,19 @@ export const vaultRecordSchema = z
 export type VaultRecord = z.infer<typeof vaultRecordSchema>;
 const recordCid = z.object({ uri: opaque, cid: opaque });
 export const storedVaultSchema = recordCid.extend({ value: vaultRecordSchema });
+/** A record from before slots were sealed with X-Wing. Nothing reads it any more; its CID still names what a new vault replaces. */
+export const outdatedVaultSchema = recordCid.extend({
+  value: z.object({
+    $type: z.literal(VAULT_COLLECTION),
+    version: z.literal(2),
+  }),
+});
 /** The vault record as the person's server holds it. */
 export type StoredVault = z.infer<typeof storedVaultSchema>;
 export const vaultUploadSchema = z.object({ blob: vaultBlobSchema });
 export const vaultWriteSchema = recordCid;
 export interface VaultReader {
-  /** The stored record, or null only when the account has none. */
+  /** The stored record, or null only when the account has none. Throws `VaultOutdatedError` for one in a format nothing reads any more. */
   read(signal?: AbortSignal): Promise<StoredVault | null>;
   download(cid: string, signal?: AbortSignal): Promise<Uint8Array>;
 }
@@ -320,20 +328,29 @@ export class VaultTransport implements VaultSnapshotTransport {
       this.active();
       return value;
     } catch (error) {
-      if (!(error instanceof NoteError)) throw error;
-      // NOTE refuses an unlinked device's refresh with INVALID_GRANT; retrying can't help.
-      if (error.code === "INVALID_RESPONSE" || error.code === "INVALID_GRANT") {
+      const refusal = error instanceof NoteError ? error : null;
+      // This transport's key opened a newer format, so an outdated record is a rollback. NOTE refuses an unlinked device's refresh with INVALID_GRANT. Retrying helps neither.
+      if (
+        error instanceof VaultOutdatedError ||
+        refusal?.code === "INVALID_RESPONSE" ||
+        refusal?.code === "INVALID_GRANT"
+      ) {
         this.stop();
         throw new VaultAccessError(
           "Couldn’t verify your notepad. Unlock again.",
         );
       }
+      if (!refusal) throw error;
       throw new SyncFailure(
-        (error.reason && limitReasons[error.reason]) ??
-          failureReasons.get(error.code) ??
+        (refusal.reason && limitReasons[refusal.reason]) ??
+          failureReasons.get(refusal.code) ??
           "offline",
         "Encrypted sync unavailable",
-        { retryAfter: error.retryAfter, detail: error.detail, cause: error },
+        {
+          retryAfter: refusal.retryAfter,
+          detail: refusal.detail,
+          cause: refusal,
+        },
       );
     }
   }
@@ -619,7 +636,7 @@ export class VaultTransport implements VaultSnapshotTransport {
     return this.putRecord(
       {
         $type: VAULT_COLLECTION,
-        version: 2,
+        version: 3,
         ...header,
         root: published.root,
         blobs: published.blobs,

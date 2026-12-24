@@ -18,7 +18,7 @@ export async function commitmentToAnySecret(
       "SHA-256",
       encoder.encode(
         JSON.stringify([
-          "flow-note/v3/link-commitment",
+          "flow-note/v4/link-commitment",
           sodium.to_base64(nonce, sodium.base64_variants.URLSAFE_NO_PADDING),
           request.kind,
           request.label,

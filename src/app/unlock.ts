@@ -1,4 +1,5 @@
 import {
+  ACCESS_FORMAT,
   type AccessContext,
   type AccessMetadata,
   type AccessSigner,
@@ -70,6 +71,8 @@ import {
   type UnlockOptions,
   type UnlockResult,
   VaultMissingError,
+  VaultOutdatedError,
+  VaultRolledBackError,
 } from "./runtime.ts";
 
 /**
@@ -211,9 +214,9 @@ export interface UnlockPort extends VaultPort<VaultIdentity> {
   revokeDevices?(
     recipientIds: readonly string[] | { except: readonly string[] },
   ): Promise<void>;
-  /** Replacing the notepad at `cid`, which this passkey can't open, with a new one (`prepareStartOver`). */
+  /** Replacing the notepad at `cid`, which this passkey can't open, with a new one (`prepareStartOver`). `replaces` is `"outdated"` for one in a format nobody can open (`VaultOutdatedError`). */
   prepareStartOver?(cid: string): Promise<{
-    replaces: VaultHeader;
+    replaces: VaultHeader | "outdated";
     publish(key: Uint8Array, state: VerifiedVault): Promise<void>;
   }>;
 }
@@ -834,7 +837,7 @@ async function requestedRecipient(request: RecipientRequest, did: string) {
  * signed. Undefined when it can't be read or verified, so nobody can tell.
  */
 async function listedAfterLostAnswer(
-  port: Pick<UnlockPort, "readHeader">,
+  port: Pick<UnlockPort, "readHeader" | "checkpoint">,
   key: Uint8Array,
   did: string,
   recipient: VaultRecipient,
@@ -1011,11 +1014,21 @@ export async function addVaultRecipient(
     port.dispose?.();
   }
 }
+/** The version in the host's answer isn't authenticated, so for a device that pinned the current format an outdated record is a rollback. */
+function refuseRollback(checkpoint: CheckpointPolicy | null) {
+  if (lastCheckpoint(checkpoint)?.pinned.format === ACCESS_FORMAT)
+    throw new VaultRolledBackError();
+}
+/** The account's record, or null when it has none. Throws `VaultOutdatedError` for one nothing opens any more, or `VaultRolledBackError` when this device pinned a newer one. */
 export async function readRemoteHeader(
-  port: Pick<VaultPort<unknown>, "readHeader">,
+  port: Pick<VaultPort<unknown>, "readHeader" | "checkpoint">,
   guard: () => void,
 ) {
-  const remote = await port.readHeader();
+  const remote = await port.readHeader().catch(async (error) => {
+    if (error instanceof VaultOutdatedError)
+      refuseRollback(await port.checkpoint());
+    throw error;
+  });
   guard();
   if (remote) {
     remote.header = vaultRecordSchema.parse(remote.header);
@@ -1107,25 +1120,31 @@ async function startOver(
   if (!replacement) throw new Error("Reset unavailable");
   const checkpoint = await port.checkpoint();
   guard();
+  if (replacement.replaces === "outdated") refuseRollback(checkpoint);
+  // The new notepad takes its id from the file, and may not share the old one's local database.
+  if (lastCheckpoint(checkpoint)?.vault === recovery.vault)
+    throw new Error("Recovery belongs to another vault");
   const { credentialId, prf, admin } = await answeringPasskey(port, did, guard);
   let key: Uint8Array | undefined;
   let replaced = false;
   try {
     const signer = admin.recipient;
-    const { accessSalt, access } = replacement.replaces;
-    const opens = await unwrapAccessKey(
-      { accessSalt, access },
-      prf,
-      credentialId,
-      did,
-    ).catch((error) => {
-      if (noSlot(error)) return null;
-      throw error;
-    });
-    opens?.fill(0);
-    // A passkey this browser's pin names an admin was removed, not unlisted, and doesn't start over.
-    if (opens || (await removedAdmin(signer, checkpoint)))
-      throw new UnlockError(START_OVER_LISTED);
+    if (replacement.replaces !== "outdated") {
+      const { accessSalt, access } = replacement.replaces;
+      const opens = await unwrapAccessKey(
+        { accessSalt, access },
+        prf,
+        credentialId,
+        did,
+      ).catch((error) => {
+        if (noSlot(error)) return null;
+        throw error;
+      });
+      opens?.fill(0);
+      // A passkey this browser's pin names an admin was removed, not unlisted, and doesn't start over.
+      if (opens || (await removedAdmin(signer, checkpoint)))
+        throw new UnlockError(START_OVER_LISTED);
+    }
     guard();
     key = await createVaultKey();
     const state = await createdState(key, did, recovery, admin);

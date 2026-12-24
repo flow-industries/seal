@@ -30,6 +30,8 @@ export {
   type SyncStatus,
   UnlockError,
   VaultMissingError,
+  VaultOutdatedError,
+  VaultRolledBackError,
 } from "./app/runtime.ts";
 export type { EntryRunner, RevisionOrigin } from "./crypto/authorship.ts";
 export {
