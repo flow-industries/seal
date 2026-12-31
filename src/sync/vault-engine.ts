@@ -207,13 +207,16 @@ export class VaultSyncEngine {
             const published = new Map(
               entries.map((entry) => [entry.id, entry]),
             );
-            for (const { id, revision } of pending)
+            for (const { id, revision } of pending) {
+              const entry = published.get(id);
               await database.acknowledge(
                 id,
                 revision,
                 revision,
-                published.get(id),
+                entry,
+                entry?.encryptedBlobs,
               );
+            }
           },
         );
         const restored = behind > 0;

@@ -3,7 +3,11 @@ import { z } from "zod";
 import { NOTE_APP, type VaultApp } from "../app/profile.ts";
 import type { EntryAuthor } from "../crypto/authorship.ts";
 import type { Envelope } from "../crypto/index.ts";
-import { encodeBlob } from "../sync/vault-snapshot.ts";
+import {
+  decodeBlob,
+  encodeBlob,
+  type SnapshotEntry,
+} from "../sync/vault-snapshot.ts";
 export interface StoredRevision {
   id: string;
   envelope: Envelope;
@@ -36,16 +40,8 @@ export interface PendingWrite extends StoredRevision {
 }
 type RevisionProof = Pick<
   StoredRevision,
-  "revision" | "envelope" | "chunkHashes"
+  "revision" | "envelope" | "chunkHashes" | "encryptedBlobs"
 >;
-function encryptedBase(value: RevisionProof, cid: string) {
-  return {
-    cid,
-    revision: value.revision,
-    envelope: { ...value.envelope },
-    chunkHashes: value.chunkHashes?.slice(),
-  };
-}
 interface HistoryRevision extends StoredRevision {
   historyId: string;
   order: number;
@@ -340,8 +336,17 @@ export class VaultDatabase extends Dexie {
    * across restarts, until the host has it again or the two were reconciled.
    */
   ahead!: Table<{ id: string }, string>;
-  constructor(owner: string, vault: string, epoch = 1, storage?: VaultStorage) {
+  private readonly keepsBaseChunks: boolean;
+  /** `keepsBaseChunks`: a waiting edit keeps the chunks of the revision it was made on, which only a merge reads. */
+  constructor(
+    owner: string,
+    vault: string,
+    epoch = 1,
+    storage?: VaultStorage,
+    keepsBaseChunks = false,
+  ) {
     super(nameIn(storage, owner, vault, epoch), dexieDependencies(storage));
+    this.keepsBaseChunks = keepsBaseChunks;
     this.version(1).stores({
       items: "id",
       outbox: "id",
@@ -446,6 +451,19 @@ export class VaultDatabase extends Dexie {
     Dexie.on("storagemutated", changed);
     return () => Dexie.on("storagemutated").unsubscribe(changed);
   }
+  private encryptedBase(
+    value: RevisionProof,
+    cid: string,
+  ): PendingWrite["baseRevision"] {
+    const base = {
+      cid,
+      revision: value.revision,
+      envelope: { ...value.envelope },
+      chunkHashes: value.chunkHashes?.slice(),
+    };
+    if (!this.keepsBaseChunks) return base;
+    return { ...base, encryptedBlobs: value.encryptedBlobs?.slice() };
+  }
   async save(
     value: Omit<StoredRevision, "sequence">,
     expectedSequence: number | null,
@@ -468,11 +486,11 @@ export class VaultDatabase extends Dexie {
           throw new StaleWriteError("Concurrent local edit during sync");
         let base: PendingWrite["baseRevision"];
         if (value.baseCid !== null) {
-          if (rebase) base = encryptedBase(rebase.revision, value.baseCid);
+          if (rebase) base = this.encryptedBase(rebase.revision, value.baseCid);
           else if (pending?.baseCid === value.baseCid)
             base = pending.baseRevision;
           else if (!pending && previous?.baseCid === value.baseCid)
-            base = encryptedBase(previous, value.baseCid);
+            base = this.encryptedBase(previous, value.baseCid);
         }
         const next = { ...value, sequence: (previous?.sequence ?? 0) + 1 };
         await this.items.put({ ...next });
@@ -523,11 +541,13 @@ export class VaultDatabase extends Dexie {
     }
     await this.historyState.put(state);
   }
+  /** The host took `revision`. An edit made since then waits on top of it: `published`, whose `chunks` come as the snapshot sent them. */
   async acknowledge(
     id: string,
     revision: string,
     cid: string,
-    published?: RevisionProof,
+    published?: Omit<RevisionProof, "encryptedBlobs">,
+    chunks?: SnapshotEntry["encryptedBlobs"],
   ): Promise<void> {
     await this.transaction("rw", this.items, this.outbox, async () => {
       const pending = await this.outbox.get(id);
@@ -542,7 +562,10 @@ export class VaultDatabase extends Dexie {
           );
         await this.outbox.update(id, {
           baseCid: cid,
-          baseRevision: encryptedBase(published, cid),
+          baseRevision: this.encryptedBase(
+            { ...published, encryptedBlobs: chunks?.map(decodeBlob) },
+            cid,
+          ),
         });
       }
       await this.items.update(id, { baseCid: cid });

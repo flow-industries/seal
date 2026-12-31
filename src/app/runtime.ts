@@ -113,6 +113,14 @@ export interface NoteRuntime {
   subscribeTrustLoss?(listener: (loss: TrustLoss) => void): () => void;
   subscribe?(listener: SyncListener): () => void;
   sync?(): Promise<SyncReport>;
+  /**
+   * Reads now, and saves only if a save is due, as the runtime does by itself
+   * every `SYNC_INTERVAL_MS`: for an app that hears the vault changed, where
+   * `sync()` would have two writers answer each other's saves without end.
+   * While a refusal's or a busy answer's wait runs it does nothing. During a
+   * sync, one more follows it, however many calls ask.
+   */
+  syncWhenDue?(): void;
   /** The host's own words for the refusal the last save met, when it gave any. */
   refusalDetail?(): string | undefined;
   /** Who can open the vault, as this runtime last verified it; absent on a runtime that never syncs. */

@@ -1137,3 +1137,85 @@ test("a sync reports what it read and how many items it couldn't", async () => {
   }
   expect(await runtime.sync()).toEqual({ read: false, unreadable: 1 });
 });
+
+test("syncWhenDue reads at once, saves only when a save is due, and follows a running sync once", async () => {
+  const session = createSession({
+    owner: "did:plc:due",
+    vault: crypto.randomUUID(),
+    key: await createVaultKey(),
+  });
+  let snapshot: VaultSnapshot | null = null;
+  let reads = 0;
+  let writes = 0;
+  let reading: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+  let refuse = false;
+  const runtime = synchronizedRuntime(session, async () => ({
+    version: 2,
+    async readSnapshot() {
+      reads++;
+      await reading?.promise;
+      return structuredClone(snapshot);
+    },
+    async writeSnapshot(entries) {
+      if (refuse) throw new SyncFailure("quota", "refused");
+      snapshot = { cid: `cid-${++writes}`, entries: structuredClone(entries) };
+      return { cid: snapshot.cid };
+    },
+  }));
+  const idle = async () => {
+    for (let quiet = 0; quiet < 3; quiet++) {
+      await runtime.settled();
+      await Bun.sleep(5);
+    }
+  };
+  const start = Date.now();
+  try {
+    await runtime.sync();
+    const id = await session.create("due.md");
+    runtime.syncWhenDue();
+    await idle();
+    expect(writes).toBe(1);
+
+    await session.save(id, "too soon to save");
+    let before = reads;
+    runtime.syncWhenDue();
+    await idle();
+    expect([reads - before, writes]).toEqual([1, 1]);
+
+    before = reads;
+    reading = Promise.withResolvers();
+    runtime.syncWhenDue();
+    for (let call = 0; call < 3; call++) runtime.syncWhenDue();
+    reading.resolve();
+    await idle();
+    expect([reads - before, writes]).toEqual([2, 1]);
+
+    before = reads;
+    reading = Promise.withResolvers();
+    runtime.syncWhenDue();
+    runtime.syncWhenDue();
+    const saved = runtime.sync();
+    reading.resolve();
+    await saved;
+    expect(writes).toBe(2);
+    await idle();
+    expect(reads - before).toBe(2);
+
+    await session.save(id, "due by now");
+    setSystemTime(new Date(start + SAVE_INTERVAL_MS + 60_000));
+    runtime.syncWhenDue();
+    await idle();
+    expect(writes).toBe(3);
+
+    refuse = true;
+    await session.save(id, "refused");
+    await runtime.sync();
+    before = reads;
+    runtime.syncWhenDue();
+    await idle();
+    expect([reads - before, writes]).toEqual([0, 3]);
+  } finally {
+    setSystemTime();
+    runtime.lock();
+  }
+});

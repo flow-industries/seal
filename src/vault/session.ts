@@ -98,6 +98,12 @@ export interface NoteSearchIndex {
 export interface FileMerge {
   id: string;
   path: string;
+  /**
+   * The host's last revision that this device's edit includes, or null when
+   * there was none or this device didn't keep it, as for an edit made before
+   * the app had a `mergeFile`.
+   */
+  base: Uint8Array | null;
   /** This device's edit, which the host never had. */
   mine: Uint8Array;
   /** The host's revision, made without that edit. */
@@ -108,7 +114,8 @@ export interface FileMerge {
  * both, or null to keep them as two files. A throw counts as null. It runs
  * inside a sync, which runs it again when another write lands meanwhile, so it
  * should be quick and change nothing itself. Once merged bytes are saved,
- * `theirs` is the revision this device's edit is based on.
+ * `theirs` is the `base` of the next merge; it is too once both files were
+ * kept, though this device's file may never have had what `theirs` added.
  *
  * It is asked only about an edit still waiting to sync, when both sides kept
  * the file at the same path and out of the trash, and never about a revision
@@ -464,6 +471,7 @@ export class VaultSession {
       options.vault,
       options.epoch,
       options.storage,
+      options.mergeFile !== undefined,
     );
   }
   /** Adopts the access a sync verified, against which every signature is checked from now on. */
@@ -2571,9 +2579,16 @@ export class VaultSession {
       ? "undecided"
       : "current";
   }
-  /** Saves `pending` and the host's `remote` revision as one, when the app merged them; false leaves both to `applyRemote`. */
+  /** The file `pending` was made on, or null when nothing kept its chunks. */
+  private async baseBytes(pending: PendingWrite): Promise<Uint8Array | null> {
+    const base = pending.baseRevision;
+    if (!base?.encryptedBlobs) return null;
+    return (await this.read({ ...pending, ...base })).bytes;
+  }
+  /** Saves `observed`, still waiting as `pending`, and the host's `remote` revision as one, when the app merged them; false leaves both to `applyRemote`. */
   private async mergeEdits(
-    pending: StoredRevision,
+    pending: PendingWrite,
+    observed: StoredRevision,
     local: VaultItem,
     remote: StoredRevision,
     remoteItem: VaultItem,
@@ -2596,6 +2611,7 @@ export class VaultSession {
       bytes = await mergeFile({
         id: remote.id,
         path,
+        base: await this.baseBytes(pending),
         mine: local.bytes.slice(),
         theirs: remoteItem.bytes.slice(),
       });
@@ -2611,8 +2627,8 @@ export class VaultSession {
     const lost = noLoss();
     await this.persist(
       merged,
-      await this.carries(lost, merged, pending, remote),
-      pending,
+      await this.carries(lost, merged, observed, remote),
+      observed,
       remote,
     );
     this.reportTrustLoss(lost);
@@ -2662,7 +2678,7 @@ export class VaultSession {
         pending &&
         !wentBack &&
         !keepBoth &&
-        (await this.mergeEdits(observed, current, stored, remoteItem))
+        (await this.mergeEdits(pending, observed, current, stored, remoteItem))
       ) {
         await this.database.published.put({ digest });
         await this.database.ahead.delete(record.id);

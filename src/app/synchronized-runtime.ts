@@ -96,6 +96,7 @@ export function synchronizedRuntime(
       | "subscribe"
       | "subscribeTrustLoss"
       | "sync"
+      | "syncWhenDue"
       | "unreadable"
       | "refusalDetail"
       | "restoredAt"
@@ -112,6 +113,7 @@ export function synchronizedRuntime(
   let stopped = false;
   let running: Promise<SyncReport> | null = null;
   let followUp: Promise<SyncReport> | null = null;
+  let dueFollowUp = false;
   let lastStatus: SyncStatus | undefined;
   let saveDueAt = 0;
   /**
@@ -234,6 +236,17 @@ export function synchronizedRuntime(
     else if (leaving && running) void saveAfterRunning();
     else void synchronize(leaving || Date.now() >= saveDueAt);
   }
+  /** A running sync may have read before the change the caller heard of, so one more follows it, unless one that started since already does. */
+  function syncWhenDue() {
+    if (!running) return synchronizeWhenDue();
+    if (dueFollowUp) return;
+    dueFollowUp = true;
+    const next = () => {
+      dueFollowUp = false;
+      if (!running && !followUp) synchronizeWhenDue();
+    };
+    void running.then(next, next);
+  }
   const unsubscribe = session.database.subscribe("outbox", () => {
     void (running ?? Promise.resolve())
       .then(async () => {
@@ -314,6 +327,7 @@ export function synchronizedRuntime(
       };
     },
     sync: syncNow,
+    syncWhenDue,
     unreadable: () => engine?.unreadable() ?? 0,
     refusalDetail: () => refusalDetail,
     restoredAt: () => restoredAt,

@@ -91,14 +91,15 @@ When this device and another writer change one attachment at once, sync keeps bo
 ```ts
 const vault = await openDeviceVault(seed, {
   ...options,
-  mergeFile: ({ path, mine, theirs }) =>
-    path.endsWith(".json") ? mergeJson(mine, theirs) : null,
+  mergeFile: ({ path, base, mine, theirs }) =>
+    base && path.endsWith(".json") ? mergeJson(base, mine, theirs) : null,
 });
 ```
 
 It returns the bytes to save in place of both, or null to keep them as two files; a throw counts as null. The merged bytes sync as this device's next edit, written on top of the host's version.
 
-- It gets no common ancestor, because the vault doesn't keep one.
+- `base` is the host's last revision that this device's edit includes, so a three-way merge can tell an addition from a deletion. It is null when both sides created the file, and for an edit saved before the app had a `mergeFile`. While an edit waits to sync, the device keeps that revision's bytes beside it, encrypted, so a waiting edit takes up to twice its space.
+- After it returns null, both files stay and `theirs` becomes the next `base`, although this device's file may never have had what `theirs` added.
 - It runs inside a sync and may run again when another write lands meanwhile, so it should be quick and change nothing itself.
 - It is asked only when both versions have the same path and neither is in the trash or deleted.
 - It is never asked about a revision written after this device saw the host go back.
@@ -153,6 +154,8 @@ PLOT keeps no notes. It stores each chart as one file, and `VaultFiles` is what 
 They are the items a linked device reaches with `listAttachments`, `readAttachment` and `saveAttachment`, so both see the same files. No call reads the bytes as text, rewrites a link or runs Markdown or MDX code, and each refuses a note or a folder. A path can't end in `.md` or `.mdx`, which only notes have.
 
 Every write is compare-and-swap. An existing file needs the `revision` and `digest` the edit was made on, and the write throws `NoteChangedError` when that is no longer the stored revision. `mergeFile` works here as on a device; pass it in the `services` of the unlock port.
+
+An app that hears of a change to the vault, for example from its server, calls `runtime.syncWhenDue()`. It reads at once and saves only when a save is due. `sync()` always saves, so two open writers that called it on each other's changes would never stop.
 
 ## Modules
 

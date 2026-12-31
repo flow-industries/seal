@@ -2,10 +2,12 @@ import { beforeEach, expect, test } from "bun:test";
 import Dexie from "dexie";
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { PLOT_APP } from "../app/profile.ts";
+import { createVaultKey } from "../crypto/index.ts";
 import * as kit from "../testing/kit.ts";
 import { type AdminBrowser, adminBrowser, fakeNote } from "../testing/kit.ts";
 import type { VaultFiles } from "./files.ts";
-import type { FileMerge, MergeFile } from "./session.ts";
+import { createSession, type FileMerge, type MergeFile } from "./session.ts";
+import { revisionDigest } from "./storage.ts";
 
 Dexie.dependencies.IDBKeyRange = IDBKeyRange;
 beforeEach(() => {
@@ -92,7 +94,13 @@ for (const [name, mine, theirs] of [
       [[path, "a,b,base"]],
     ]);
     expect(asked).toEqual([
-      { id, path, mine: text("a,base"), theirs: text("b,base") },
+      {
+        id,
+        path,
+        base: text("base"),
+        mine: text("a,base"),
+        theirs: text("b,base"),
+      },
     ]);
   }, 20_000);
 
@@ -165,3 +173,158 @@ test("an edit made on merged bytes merges again on the next change", async () =>
     [[path, "a,b,base,c,d"]],
   ]);
 }, 20_000);
+
+/** Keeps every line either side added and drops every line either side deleted; without a base it can't tell which is which. */
+const threeWay: MergeFile = ({ base, mine, theirs }) => {
+  if (!base) return null;
+  const lines = (bytes: Uint8Array) => new Set(untext(bytes).split(","));
+  const [before, own, other] = [lines(base), lines(mine), lines(theirs)];
+  const kept = [...before].filter((line) => own.has(line) && other.has(line));
+  const added = [...own, ...other].filter((line) => !before.has(line));
+  return text([...new Set([...kept, ...added])].sort().join());
+};
+test("a merge with its base keeps both additions and both deletions", async () => {
+  const { own, other, settle } = await concurrent(threeWay, {
+    // More saves than history keeps of a note, so pruning would have lost the base.
+    mine: [...Array.from({ length: 35 }, (_, i) => `base,x${i}`), "a,base"],
+    theirs: ["b,base"],
+  });
+  await own.sync();
+  await other.sync();
+  expect(await contents(own.files)).toEqual([[path, "a,b,base"]]);
+  // The merged file is the base now: one side deletes a line, the other adds one.
+  await write(other.files, "b,base");
+  await other.sync();
+  await write(own.files, "a,b,base,c");
+  expect(await settle()).toEqual([[[path, "b,base,c"]], [[path, "b,base,c"]]]);
+}, 30_000);
+
+test("a base spans every chunk of a large file", async () => {
+  const admin = await adminBrowser(fakeNote(PLOT_APP));
+  const long = "x".repeat(900_000);
+  const other = await browser(admin);
+  await write(other.files, long);
+  await other.sync();
+  const bases: (Uint8Array | null)[] = [];
+  const own = await browser(admin, (file) => {
+    bases.push(file.base);
+    return threeWay(file);
+  });
+  await write(other.files, `${long},b`);
+  await other.sync();
+  await write(own.files, `${long},a`);
+  await own.sync();
+  expect(bases).toEqual([text(long)]);
+  expect(await contents(own.files)).toEqual([[path, `a,b,${long}`]]);
+  own.lock();
+  other.lock();
+}, 30_000);
+
+test("an edit saved while the one before it uploads is based on what was uploaded", async () => {
+  const admin = await adminBrowser(fakeNote(PLOT_APP));
+  const bases: (string | null)[] = [];
+  const { browserRpc } = admin.note;
+  let duringUpload: (() => Promise<void>) | undefined;
+  const own = await browser(
+    {
+      ...admin,
+      note: {
+        ...admin.note,
+        browserRpc: {
+          ...browserRpc,
+          async put(record, expectedCid) {
+            const written = await browserRpc.put(record, expectedCid);
+            const during = duringUpload;
+            duringUpload = undefined;
+            await during?.();
+            return written;
+          },
+        },
+      },
+    },
+    (file) => {
+      bases.push(file.base && untext(file.base));
+      return threeWay(file);
+    },
+  );
+  await write(own.files, "zero");
+  await own.sync();
+  await write(own.files, "one");
+  duringUpload = () => write(own.files, "one,two");
+  await own.sync();
+  expect(duringUpload).toBeUndefined();
+  const other = await browser(admin);
+  expect(await contents(other.files)).toEqual([[path, "one"]]);
+  await write(other.files, "one,three");
+  await other.sync();
+  await own.sync();
+  expect(await contents(own.files)).toEqual([[path, "one,three,two"]]);
+  expect(bases).toEqual(["one"]);
+  own.lock();
+  other.lock();
+}, 30_000);
+
+const owner = "did:plc:base";
+async function sessions(mergeFile?: MergeFile) {
+  const key = await createVaultKey();
+  const vault = crypto.randomUUID();
+  const own = createSession({ owner, vault, key, mergeFile });
+  Dexie.dependencies.indexedDB = new IDBFactory();
+  return { own, other: createSession({ owner, vault, key }) };
+}
+
+test("two files created under one id at once have no base", async () => {
+  const bases: (Uint8Array | null)[] = [];
+  const { own, other } = await sessions((file) => {
+    bases.push(file.base);
+    return union(file);
+  });
+  await own.saveAsset(id, "system.json", text("mine"));
+  await other.saveAsset(id, "system.json", text("theirs"));
+  const theirs = await other.database.items.get(id);
+  if (!theirs) throw new Error("Missing file");
+  await own.applyRemote(
+    {
+      cid: "cid",
+      record: {
+        $type: "game.flow.note.item",
+        id,
+        revision: theirs.revision,
+        envelope: theirs.envelope,
+        chunkHashes: theirs.chunkHashes,
+        blobs: [],
+      },
+    },
+    theirs.encryptedBlobs,
+  );
+  expect(untext(await own.openAsset(id))).toBe("mine,theirs");
+  expect(bases).toEqual([null]);
+  own.lock();
+  other.lock();
+});
+
+test("only a session that merges keeps the base's chunks beside a waiting edit", async () => {
+  for (const mergeFile of [undefined, union]) {
+    const { own } = await sessions(mergeFile);
+    await own.saveAsset(id, "system.json", text("base"));
+    const base = await own.database.items.get(id);
+    if (!base) throw new Error("Missing file");
+    await own.database.acknowledge(id, base.revision, "cid");
+    await own.saveAsset(id, "system.json", text("edit"), {
+      revision: base.revision,
+      digest: await revisionDigest(base),
+    });
+    const waiting = await own.database.outbox.get(id);
+    expect(waiting?.baseRevision).toEqual({
+      cid: "cid",
+      revision: base.revision,
+      envelope: base.envelope,
+      chunkHashes: base.chunkHashes,
+      ...(mergeFile && { encryptedBlobs: base.encryptedBlobs }),
+    });
+    expect("encryptedBlobs" in (waiting?.baseRevision ?? {})).toBe(
+      mergeFile !== undefined,
+    );
+    own.lock();
+  }
+});
