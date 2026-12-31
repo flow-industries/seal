@@ -2,6 +2,7 @@ import type { VaultRecipient } from "../crypto/access.ts";
 import type { RevisionOrigin } from "../crypto/authorship.ts";
 import type { RecoveryFile } from "../crypto/index.ts";
 import type { UnsealedEntry } from "../sync/rekey.ts";
+import type { VaultFiles } from "../vault/files.ts";
 import type {
   ContentSource,
   Provenance,
@@ -12,6 +13,7 @@ import type {
 import type { AttachmentInsertion } from "../writing/attachments.ts";
 import type { ComposeRequest } from "../writing/composer.ts";
 import type { WritingPreferences } from "../writing/preferences.ts";
+import { NOTE_APP, type VaultApp } from "./profile.ts";
 export interface NoteView {
   id: string;
   path: string;
@@ -111,6 +113,14 @@ export interface NoteRuntime {
   subscribeTrustLoss?(listener: (loss: TrustLoss) => void): () => void;
   subscribe?(listener: SyncListener): () => void;
   sync?(): Promise<SyncReport>;
+  /**
+   * Reads now, and saves only if a save is due, as the runtime does by itself
+   * every `SYNC_INTERVAL_MS`: for an app that hears the vault changed, where
+   * `sync()` would have two writers answer each other's saves without end.
+   * While a refusal's or a busy answer's wait runs it does nothing. During a
+   * sync, one more follows it, however many calls ask.
+   */
+  syncWhenDue?(): void;
   /** The host's own words for the refusal the last save met, when it gave any. */
   refusalDetail?(): string | undefined;
   /** Who can open the vault, as this runtime last verified it; absent on a runtime that never syncs. */
@@ -132,6 +142,8 @@ export interface NoteRuntime {
    * version as a recovered draft instead.
    */
   keepBoth?(): Promise<SyncReport>;
+  /** The vault as opaque files, for an app that stores no notes; absent on a runtime over no session. */
+  files?: VaultFiles;
   lock(): void;
 }
 /** What one sync achieved. */
@@ -195,15 +207,20 @@ export const SYNC_BUSY = "Saved locally · Syncing again in a moment";
  * covers both a lost answer and an upload NOTE stopped receiving, and the
  * cause may be on either side, so neither line blames the person's network.
  */
-export const TRANSIENT_CAUSES = {
+export const transientCauses = ({ name }: VaultApp) => ({
   connection: "The connection failed.",
-  busy: "NOTE is busy with other uploads from your account.",
-} as const;
+  busy: `${name} is busy with other uploads from your account.`,
+});
+export const TRANSIENT_CAUSES = transientCauses(NOTE_APP);
 /** What an unlock or a link says after a `transientFailure`. */
-export const TRANSIENT_FAILURES = {
-  connection: `${TRANSIENT_CAUSES.connection} Try again in a moment.`,
-  busy: `${TRANSIENT_CAUSES.busy} Try again in a moment.`,
-} as const;
+export function transientFailures(app: VaultApp) {
+  const { connection, busy } = transientCauses(app);
+  return {
+    connection: `${connection} Try again in a moment.`,
+    busy: `${busy} Try again in a moment.`,
+  };
+}
+export const TRANSIENT_FAILURES = transientFailures(NOTE_APP);
 
 /** A refusal that sync waits out before trying on its own again. */
 export type SyncRefusal =
@@ -297,11 +314,11 @@ export class AccessRemovedError extends UnlockError {
 /** The account holds no notepad: `held` when this device had one from it before. */
 export class VaultMissingError extends UnlockError {
   readonly held: boolean;
-  constructor(held: boolean) {
+  constructor(held: boolean, app: VaultApp = NOTE_APP) {
     super(
       held
         ? "Your account no longer holds your notepad. If you didn’t delete it, keep this device’s copy: it may be the only one left."
-        : "Your account has no notepad yet. Set one up in NOTE first.",
+        : `Your account has no notepad yet. Set one up in ${app.name} first.`,
     );
     this.held = held;
   }
@@ -327,18 +344,18 @@ export class NotListedError extends UnlockError {
  */
 export class VaultOutdatedError extends UnlockError {
   readonly cid: string;
-  constructor(cid: string) {
+  constructor(cid: string, { name }: VaultApp = NOTE_APP) {
     super(
-      "Your notepad was saved with an older kind of encryption that NOTE can’t open any more. Start a new notepad in NOTE to continue.",
+      `Your notepad was saved with an older kind of encryption that ${name} can’t open any more. Start a new notepad in ${name} to continue.`,
     );
     this.cid = cid;
   }
 }
 /** The account holds a record in a format from before the vault this device pinned, so its host went back. */
 export class VaultRolledBackError extends UnlockError {
-  constructor() {
+  constructor({ name }: VaultApp = NOTE_APP) {
     super(
-      "Your account returned a copy of your notepad from long before the one this device opened, so NOTE stopped. Keep this device’s copy: it may be the only one left.",
+      `Your account returned a copy of your notepad from long before the one this device opened, so ${name} stopped. Keep this device’s copy: it may be the only one left.`,
     );
   }
 }
@@ -370,8 +387,9 @@ export class RecoveryConfirmationError extends UnlockError {
  * another passkey looks exactly like a planted change, so this says both, and
  * what each means. A browser opens the new root again once it has no pin.
  */
-export const UNTRUSTED_CHANGE =
-  "NOTE detected an untrusted change to who can open your notepad and stopped to protect it. If you started over with a recovery file on another device, that change is yours: clearing this site’s data in your browser lets this browser open it, and discards any edits it hasn’t synced. If you didn’t, leave this browser as it is and open your notepad on a device you trust.";
+export const untrustedChange = ({ name }: VaultApp) =>
+  `${name} detected an untrusted change to who can open your notepad and stopped to protect it. If you started over with a recovery file on another device, that change is yours: clearing this site’s data in your browser lets this browser open it, and discards any edits it hasn’t synced. If you didn’t, leave this browser as it is and open your notepad on a device you trust.`;
+export const UNTRUSTED_CHANGE = untrustedChange(NOTE_APP);
 /**
  * Entries that couldn't be re-sealed; dropping them lets the removal finish.
  * `revoked` says the removed devices' tokens were already revoked on an
@@ -379,17 +397,22 @@ export const UNTRUSTED_CHANGE =
  */
 export class RekeyBlockedError extends UnlockError {
   readonly failed: UnsealedEntry[];
-  constructor(failed: UnsealedEntry[], revoked = false, reset = false) {
+  constructor(
+    failed: UnsealedEntry[],
+    revoked = false,
+    reset = false,
+    { name }: VaultApp = NOTE_APP,
+  ) {
     const items = failed.length === 1 ? "one item" : `${failed.length} items`;
     let message: string;
     if (reset)
       message = revoked
-        ? `NOTE couldn’t re-encrypt ${items}, so the reset didn’t finish, though linked devices were already signed out. Remove the items to finish.`
-        : `NOTE couldn’t re-encrypt ${items}, so nothing was reset. Remove them to finish.`;
+        ? `${name} couldn’t re-encrypt ${items}, so the reset didn’t finish, though linked devices were already signed out. Remove the items to finish.`
+        : `${name} couldn’t re-encrypt ${items}, so nothing was reset. Remove them to finish.`;
     else
       message = revoked
-        ? `NOTE couldn’t re-encrypt ${items}, so the removal didn’t finish. Whoever you removed can still read new notes until it does. Remove the items to finish.`
-        : `NOTE couldn’t re-encrypt ${items}, so nobody was removed. They may have been written by the device you’re removing. Remove them to finish.`;
+        ? `${name} couldn’t re-encrypt ${items}, so the removal didn’t finish. Whoever you removed can still read new notes until it does. Remove the items to finish.`
+        : `${name} couldn’t re-encrypt ${items}, so nobody was removed. They may have been written by the device you’re removing. Remove them to finish.`;
     super(message);
     this.failed = failed;
   }

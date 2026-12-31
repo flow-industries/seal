@@ -1,4 +1,5 @@
 import type { VaultRecipient } from "../crypto/access.ts";
+import { NOTE_APP, type VaultApp } from "./profile.ts";
 
 export const kindNames = {
   passkey: "Passkey",
@@ -29,7 +30,11 @@ export function recoveryLabel(recipientId: string, day = new Date()) {
   const [date, short] = stamp(recipientId, day);
   return `Recovery file ${date} · ${short}`;
 }
-export function recoveryFileName(recipientId: string, day = new Date()) {
+export function recoveryFileName(
+  recipientId: string,
+  day = new Date(),
+  app: VaultApp = NOTE_APP,
+) {
   const [date, short] = stamp(recipientId, day);
-  return `NOTE-recovery-${date}-${short}.json`;
+  return `${app.name}-recovery-${date}-${short}.json`;
 }

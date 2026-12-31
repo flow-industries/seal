@@ -10,7 +10,11 @@ import {
 } from "../app/runtime.ts";
 import { synchronizedRuntime } from "../app/synchronized-runtime.ts";
 import { createVaultKey } from "../crypto/index.ts";
-import { createSession, type VaultSession } from "../vault/session.ts";
+import {
+  createSession,
+  type MergeFile,
+  type VaultSession,
+} from "../vault/session.ts";
 import {
   databaseName,
   pendingWrites,
@@ -67,12 +71,12 @@ function host() {
     },
   };
 }
-async function devices(count: number) {
+async function devices(count: number, mergeFile?: MergeFile) {
   const key = await createVaultKey();
   const vault = crypto.randomUUID();
   const server = host();
   const opened = Array.from({ length: count }, (_, index) => {
-    const session = createSession({ owner, vault, key });
+    const session = createSession({ owner, vault, key, mergeFile });
     Object.defineProperty(session, "database", {
       value: new VaultDatabase(owner, `${vault}-${index}`),
     });
@@ -325,6 +329,28 @@ for (const [kind, write] of [
       expect(await sources(other.session)).toEqual(["other 4", "third"]);
     },
   );
+
+test("a file written on a host this device saw go back is kept beside this device's edit, never merged with it", async () => {
+  let asked = 0;
+  const { server, opened } = await devices(2, ({ mine }) => {
+    asked++;
+    return mine;
+  });
+  const [known, other] = opened;
+  const id = crypto.randomUUID();
+  await attached(known, id, "first");
+  const backup = server.backup();
+  await attached(known, id, "second", "third");
+  server.restore(backup);
+  await known.engine.sync(false);
+  await other.engine.sync();
+  await attached(other, id, "one", "two", "three", "four");
+  const [row] = await known.session.listAssets();
+  await known.session.saveAsset(id, "file.bin", encoder.encode("unsent"), row);
+  await known.engine.sync();
+  expect(asked).toBe(0);
+  expect(await sources(known.session)).toEqual(["four", "unsent"]);
+});
 
 test("while one note is undecided, another device's edits of other notes leave no copies", async () => {
   const { server, opened } = await devices(2);

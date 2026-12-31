@@ -1,4 +1,5 @@
 import Dexie, { type ObservabilitySet } from "dexie";
+import { NOTE_APP, type VaultApp } from "../app/profile.ts";
 import type { AccessMetadata } from "../crypto/access.ts";
 import {
   type EntryAuthority,
@@ -37,6 +38,7 @@ import {
   exportFiles,
   type ItemKind,
   importFiles,
+  importLimits,
   mediaMime,
   newId,
   obsidianExport,
@@ -93,13 +95,59 @@ export interface NoteSearchIndex {
   search(query: string): Promise<{ id: string; line?: number }[]>;
   lock(): void;
 }
+/** A file this device and another writer changed at once, as `MergeFile` receives it. */
+export interface FileMerge {
+  id: string;
+  path: string;
+  /**
+   * The host's last revision that this device's edit includes. Null when there
+   * was none, when this device didn't keep it, as for an edit made before the
+   * app had a `mergeFile`, and when it can't tell, because the answer to a save
+   * was lost and `theirs` may be built on it. Without it an addition and a
+   * deletion look alike, so an app that needs to know returns null.
+   */
+  base: Uint8Array | null;
+  /** This device's edit, which the host doesn't have. */
+  mine: Uint8Array;
+  /** The host's revision, which another writer made without that edit. */
+  theirs: Uint8Array;
+}
+/**
+ * One attachment's two concurrent edits as one: the bytes to save in place of
+ * both, or null to keep them as two files. A throw counts as null, and so do
+ * anything but a `Uint8Array`, more than 32,000,000 bytes, which no device
+ * could read back, and no answer within `MERGE_LIMIT_MS`. It runs inside a
+ * sync, which waits for it and runs it again when another write lands
+ * meanwhile, so it should be quick and change nothing itself. Nothing can cut
+ * short one that never yields. Once merged bytes are saved,
+ * `theirs` is the `base` of the next merge; it is too once both files were
+ * kept, though this device's file may never have had what `theirs` added.
+ *
+ * It is asked only about an edit still waiting to sync, when both sides kept
+ * the file at the same path and out of the trash, and never about a revision
+ * written after this device saw the host go back. When the host went back and
+ * another writer saved before this device next synced, nothing shows it: what
+ * `theirs` lost with the host then looks deleted.
+ *
+ * The merged file is signed only when this session is a passkey's or a
+ * recovery file's and trusts who wrote both sides, even though nobody typed
+ * those exact bytes. Any other merge is unsigned, a linked device's always,
+ * and drops the signature the file had.
+ */
+export type MergeFile = (
+  file: FileMerge,
+) => Uint8Array | null | Promise<Uint8Array | null>;
+/** How long a sync waits for one `mergeFile` before it keeps both files. */
+export const MERGE_LIMIT_MS = 10_000;
 /**
  * What a session borrows from the app hosting it. A device or agent needs
- * neither: without a planner `assetsForNote` refuses, and without an index
+ * none of it: without a planner `assetsForNote` refuses, and without an index
  * `search` does.
  */
 export interface SessionServices {
   planPreviewAssets?: PlanPreviewAssets;
+  /** Without it, an attachment changed in two places keeps both as separate files. */
+  mergeFile?: MergeFile;
   /** A fresh, empty index; the session fills it on its first search. */
   createSearchIndex?: () => NoteSearchIndex;
 }
@@ -169,8 +217,8 @@ export interface SavedNote extends RevisionBase {
  * decides again on what is there now.
  */
 export class ChangedElsewhereError extends Error {
-  constructor() {
-    super("This note changed elsewhere, so NOTE didn’t move it. Try again.");
+  constructor({ name }: VaultApp = NOTE_APP) {
+    super(`This note changed elsewhere, so ${name} didn’t move it. Try again.`);
   }
 }
 /**
@@ -346,6 +394,7 @@ const ATTACHMENT_CACHE_ITEMS = 64;
 const ATTACHMENT_CACHE_BYTES = 32_000_000;
 const STORED_CACHE_BYTES = 32_000_000;
 export class VaultSession {
+  readonly app: VaultApp;
   readonly database: VaultDatabase;
   private key: Uint8Array | null;
   private generation = 0;
@@ -412,8 +461,10 @@ export class VaultSession {
       epoch: options.epoch,
       planPreviewAssets: options.planPreviewAssets,
       createSearchIndex: options.createSearchIndex,
+      mergeFile: options.mergeFile,
       storage: options.storage,
     };
+    this.app = options.storage?.app ?? NOTE_APP;
     this.key = options.key.slice();
     const signer = options.authorship?.signer;
     this.signer = signer
@@ -435,6 +486,7 @@ export class VaultSession {
       options.vault,
       options.epoch,
       options.storage,
+      options.mergeFile !== undefined,
     );
   }
   /** Adopts the access a sync verified, against which every signature is checked from now on. */
@@ -755,6 +807,7 @@ export class VaultSession {
           this.entryContext(),
           this.authority,
           this.runners,
+          this.app,
         );
     }
     return null;
@@ -1111,13 +1164,17 @@ export class VaultSession {
   async listNotes(): Promise<ListedNote[]> {
     return (await this.readMetadata()).notes;
   }
-  async listAssets(): Promise<AssetSummary[]> {
+  /** The attachments outside the trash, or with `trashed` those in it, at the path each was trashed from. */
+  async listAssets(trashed = false): Promise<AssetSummary[]> {
     const generation = this.generation;
     const baseline = await this.storedItems();
-    const active = (await this.metadata(baseline)).filter(
-      (item) => !item.trashed,
+    const items = await this.metadata(baseline);
+    const active = items.filter((item) =>
+      trashed
+        ? item.kind === "asset" && item.trashed && !item.permanent
+        : !item.trashed,
     );
-    const index = paths(active);
+    const index = trashed ? this.trashedPaths(active, items) : paths(active);
     const rows = new Map(baseline.map((row) => [row.id, row]));
     const assets: AssetSummary[] = [];
     for (const item of active) {
@@ -1136,6 +1193,16 @@ export class VaultSession {
     if (!this.key || generation !== this.generation)
       throw new Error("Vault locked");
     return assets;
+  }
+  /** Where trashed items were; two of them may share a path, so none is checked against another. */
+  private trashedPaths(trashed: VaultItem[], items: VaultItem[]) {
+    const folders = paths(items.filter((item) => item.kind === "folder"));
+    return new Map(
+      trashed.map(({ id, name, parent }) => {
+        const folder = parent && folders.get(parent);
+        return [id, folder ? `${folder}/${name}` : name];
+      }),
+    );
   }
   /** An attachment's length; a chunked one's from each chunk's ciphertext, which is its plaintext and tag. */
   private async plaintextLength(row: StoredRevision): Promise<number> {
@@ -1206,9 +1273,12 @@ export class VaultSession {
     const generation = this.generation;
     if (!this.key) throw new Error("Vault locked");
     const revision = newId();
-    const counter = previous
-      ? ((await this.read(previous)).revisionCounter ?? 1)
-      : 0;
+    const counters = await Promise.all(
+      [previous, baseRevision].map(async (row) =>
+        row ? ((await this.read(row, false)).revisionCounter ?? 1) : 0,
+      ),
+    );
+    const counter = Math.max(...counters);
     const prepared = await this.prepare(
       { ...item, revisionCounter: counter + 1 },
       revision,
@@ -1597,6 +1667,21 @@ export class VaultSession {
       move,
     );
   }
+  /** Moves an attachment as `rename` does, and refuses anything else. */
+  moveAsset(
+    id: string,
+    path: string,
+    base: RevisionBase,
+  ): Promise<RevisionBase> {
+    return this.writeAsset(id, path, undefined, { ...base, current: true });
+  }
+  /** Refuses a write planned on any row of `id` but the stored one, and on a note or folder. */
+  async assertAsset(id: string, base: RevisionBase): Promise<void> {
+    const stored = await this.database.items.get(id);
+    await this.assertCurrent(stored, base);
+    if (stored && (await this.read(stored, false)).kind !== "asset")
+      throw new Error("Item is not an attachment");
+  }
   /** Refuses a write planned on any row but the stored one, because another holder's edit may have landed since. */
   private async assertCurrent(
     stored: StoredRevision | undefined,
@@ -1788,7 +1873,7 @@ export class VaultSession {
             path !== paths(visible).get(id) &&
             path !== (await this.pathOf(shown, visible));
           if (sameBytes(bytes, before) || sameBytes(bytes, after)) {
-            if (moving) throw new ChangedElsewhereError();
+            if (moving) throw new ChangedElsewhereError(this.app);
             return sameBytes(bytes, after) || !base
               ? this.baseOf(stored)
               : base;
@@ -2322,8 +2407,10 @@ export class VaultSession {
       ),
     );
   }
-  async permanentRemove(id: string): Promise<void> {
+  /** `base`, when given, must name the stored row, as for `remove`. */
+  async permanentRemove(id: string, base?: RevisionBase): Promise<void> {
     const stored = await this.database.items.get(id);
+    if (base) await this.assertCurrent(stored, base);
     if (stored) await this.bury(stored);
   }
   /** Replaces `stored` with a deletion that counts past it, written on top of `over` when that is what the host holds. */
@@ -2507,6 +2594,74 @@ export class VaultSession {
       ? "undecided"
       : "current";
   }
+  /** The file `pending` was made on, or null when nothing kept its chunks or a newer one may have reached the host unconfirmed. */
+  private async baseBytes(pending: PendingWrite): Promise<Uint8Array | null> {
+    const base = pending.baseRevision;
+    if (!base?.encryptedBlobs || pending.offered?.some((o) => !o.refused))
+      return null;
+    return (await this.read({ ...pending, ...base })).bytes;
+  }
+  /** Saves `observed`, still waiting as `pending`, and the host's `remote` revision as one, when the app merged them; false leaves both to `applyRemote`. */
+  private async mergeEdits(
+    pending: PendingWrite,
+    observed: StoredRevision,
+    local: VaultItem,
+    remote: StoredRevision,
+    remoteItem: VaultItem,
+  ): Promise<boolean> {
+    const { mergeFile } = this.options;
+    if (
+      !mergeFile ||
+      [local, remoteItem].some(
+        (item) => item.kind !== "asset" || item.trashed,
+      ) ||
+      local.name !== remoteItem.name ||
+      local.parent !== remoteItem.parent
+    )
+      return false;
+    let bytes: Uint8Array | null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const items = await this.metadata(await this.storedItems());
+      const path = paths(items.filter((item) => !item.trashed)).get(remote.id);
+      if (path === undefined) return false;
+      const base = await this.baseBytes(pending);
+      const tooLate = new Promise<null>((resolve) => {
+        timer = setTimeout(resolve, MERGE_LIMIT_MS, null);
+      });
+      bytes = await Promise.race([
+        mergeFile({
+          id: remote.id,
+          path,
+          base,
+          mine: local.bytes.slice(),
+          theirs: remoteItem.bytes.slice(),
+        }),
+        tooLate,
+      ]);
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+    // An app without type checks may return anything.
+    if (!(bytes instanceof Uint8Array) || bytes.length > importLimits.fileBytes)
+      return false;
+    const merged = {
+      ...remoteItem,
+      bytes: new Uint8Array(bytes),
+      updatedAt: new Date().toISOString(),
+    };
+    const lost = noLoss();
+    await this.persist(
+      merged,
+      await this.carries(lost, merged, observed, remote),
+      observed,
+      remote,
+    );
+    this.reportTrustLoss(lost);
+    return true;
+  }
   /**
    * `wentBack`: the host lost a version this device knows it held, so this
    * revision may have been written without this device's own, which is kept
@@ -2538,6 +2693,11 @@ export class VaultSession {
       await this.database.ahead.delete(record.id);
       return;
     }
+    if (
+      pending?.offered?.some((offer) => offer.digest === digest) &&
+      (await this.database.takeOffered(stored, digest))
+    )
+      return;
     let overwritten = false;
     if (observed && observed.revision !== record.revision) {
       const current = await this.read(observed);
@@ -2547,6 +2707,16 @@ export class VaultSession {
           (await this.heldCounter(observed, pending))
       )
         throw new Error("Authenticated stale revision rejected");
+      if (
+        pending &&
+        !wentBack &&
+        !keepBoth &&
+        (await this.mergeEdits(pending, observed, current, stored, remoteItem))
+      ) {
+        await this.database.published.put({ digest });
+        await this.database.ahead.delete(record.id);
+        return;
+      }
       const unseen =
         (remoteItem.revisionCounter ?? 0) <= (current.revisionCounter ?? 1);
       if (unseen && !remoteItem.permanent) {

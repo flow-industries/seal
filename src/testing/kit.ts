@@ -5,6 +5,7 @@
  */
 import sodium from "libsodium-wrappers-sumo";
 import { localRuntime } from "../app/local-runtime.ts";
+import { NOTE_APP, type VaultApp } from "../app/profile.ts";
 import type { NoteRuntime } from "../app/runtime.ts";
 import { synchronizedRuntime } from "../app/synchronized-runtime.ts";
 import {
@@ -28,13 +29,7 @@ import {
   typedPairingCode,
 } from "../crypto/link.ts";
 import type { LinkPrompt } from "../device/client.ts";
-import {
-  DEVICE_ACCESS_PREFIX,
-  DEVICE_REFRESH_PREFIX,
-  type DeviceRequest,
-  NoteError,
-  vaultUri,
-} from "../note/types.ts";
+import { type DeviceRequest, NoteError, vaultUri } from "../note/types.ts";
 import { blobCid } from "../note/vault.ts";
 import {
   readVerifiedVaultRoot,
@@ -53,7 +48,6 @@ export const TEST_PDS = "https://pds.example";
 /** The vault record's AT URI for `TEST_DID`, as the host answers it. */
 export const TEST_VAULT_URI = vaultUri(TEST_DID);
 const did = TEST_DID;
-const uri = TEST_VAULT_URI;
 const refuse = (code: string, status: number) =>
   Response.json({ code }, { status });
 
@@ -69,7 +63,8 @@ interface LinkRequest {
  * compare-and-swap, then `accessSalt` and `access` byte-identical to the
  * record they replace.
  */
-export function fakeNote() {
+export function fakeNote(app: VaultApp = NOTE_APP) {
+  const uri = vaultUri(did, app);
   let record: StoredVault | null = null;
   let commits = 0;
   let connected = true;
@@ -81,6 +76,7 @@ export function fakeNote() {
   const authorized: DeviceRequest[] = [];
   const reads: string[] = [];
   function put(value: VaultRecord, swapRecord: string | null, device: boolean) {
+    if (value.$type !== app.collection) return refuse("INVALID_BODY", 400);
     if (swapRecord !== (record?.cid ?? null)) return refuse("CONFLICT", 409);
     if (
       device &&
@@ -123,8 +119,8 @@ export function fakeNote() {
     },
   };
   function issue(deviceId: string) {
-    const accessToken = `${DEVICE_ACCESS_PREFIX}${crypto.randomUUID()}`;
-    const refreshToken = `${DEVICE_REFRESH_PREFIX}${crypto.randomUUID()}`;
+    const accessToken = `${app.tokens.access}${crypto.randomUUID()}`;
+    const refreshToken = `${app.tokens.refresh}${crypto.randomUUID()}`;
     tokens.set(accessToken, deviceId);
     refreshes.set(refreshToken, deviceId);
     return Response.json({
@@ -148,7 +144,7 @@ export function fakeNote() {
       )
     )
       return refuse("PROOF_INVALID", 400);
-    const deviceCode = `fndc_${crypto.randomUUID()}`;
+    const deviceCode = `${app.tokens.deviceCode}${crypto.randomUUID()}`;
     const userCode = "BCDF-GHJK";
     requests.set(deviceCode, { userCode, body });
     return Response.json({ deviceCode, userCode, interval: 1, expiresIn: 600 });
@@ -174,7 +170,7 @@ export function fakeNote() {
   function publicRead(url: URL) {
     reads.push(url.pathname);
     if (url.pathname === "/xrpc/com.atproto.repo.getRecord")
-      return record
+      return record && url.searchParams.get("collection") === app.collection
         ? Response.json(record)
         : Response.json({ error: "RecordNotFound" }, { status: 400 });
     const bytes = blobs.get(url.searchParams.get("cid") ?? "");
@@ -231,6 +227,7 @@ export function fakeNote() {
     throw new NoteError("DEVICE_CODE_INVALID", 404);
   }
   return {
+    app,
     fetch,
     browserRpc,
     violations,
@@ -264,6 +261,7 @@ export async function adminBrowser(
   note: FakeNote,
   admins: readonly VaultRecipient[] = [],
 ) {
+  const { app } = note;
   const key = new Uint8Array(32).fill(9);
   const prf = new Uint8Array(32).fill(7);
   const admin = await passkeyAdmin(prf, "connected", did);
@@ -279,6 +277,7 @@ export async function adminBrowser(
     "created",
   );
   const created = new VaultTransport(note.browserRpc, {
+    app,
     key,
     did,
     ...state,
@@ -287,6 +286,7 @@ export async function adminBrowser(
   created.stop();
   let checkpoint: CheckpointPolicy | null = savedCheckpoint(state);
   const port: UnlockPort = {
+    app,
     current: () => ({ did, sessionVersion: 1 }),
     checkpoint: async () => checkpoint,
     saveCheckpoint: async (value) => {
@@ -298,6 +298,7 @@ export async function adminBrowser(
     },
     publish: async (publishedKey, published, expectedCid) => {
       const reader = new VaultTransport(note.browserRpc, {
+        app,
         key: publishedKey,
         did,
         ...published,
@@ -308,6 +309,7 @@ export async function adminBrowser(
       if (previous?.cid !== expectedCid)
         throw new Error("Vault changed during recovery");
       const writer = new VaultTransport(note.browserRpc, {
+        app,
         key: publishedKey,
         did,
         ...published,
@@ -356,7 +358,7 @@ export async function approveLink(admin: AdminBrowser, prompt: LinkPrompt) {
  */
 export async function openAdminVault(
   admin: AdminBrowser,
-): Promise<NoteRuntime & Required<Pick<NoteRuntime, "sync">>> {
+): Promise<NoteRuntime & Required<Pick<NoteRuntime, "sync" | "files">>> {
   let runtime: ReturnType<typeof synchronizedRuntime> | undefined;
   await unlockVault({
     ...admin.port,
@@ -364,7 +366,12 @@ export async function openAdminVault(
       runtime = synchronizedRuntime(
         session,
         async () =>
-          new VaultTransport(admin.note.browserRpc, { key, did, ...state }),
+          new VaultTransport(admin.note.browserRpc, {
+            app: admin.note.app,
+            key,
+            did,
+            ...state,
+          }),
       );
       return runtime;
     },
@@ -388,7 +395,9 @@ export async function dropDevices(admin: AdminBrowser): Promise<void> {
     did,
     current.value,
   );
+  const { app } = admin.note;
   const reader = new VaultTransport(admin.note.browserRpc, {
+    app,
     key: admin.key,
     did,
     ...admin.state,
@@ -410,6 +419,7 @@ export async function dropDevices(admin: AdminBrowser): Promise<void> {
     "created",
   );
   const writer = new VaultTransport(admin.note.browserRpc, {
+    app,
     key: admin.key,
     did,
     ...state,

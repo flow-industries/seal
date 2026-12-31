@@ -1,5 +1,6 @@
 import Dexie, { type ObservabilitySet, type Table } from "dexie";
 import { z } from "zod";
+import { NOTE_APP, type VaultApp } from "../app/profile.ts";
 import type { EntryAuthor } from "../crypto/authorship.ts";
 import type { Envelope } from "../crypto/index.ts";
 import { encodeBlob } from "../sync/vault-snapshot.ts";
@@ -32,19 +33,30 @@ const itemVersionKey = z.tuple([
 export interface PendingWrite extends StoredRevision {
   queuedAt: number;
   baseRevision?: RevisionProof & { cid: string };
+  /**
+   * The revisions of this item handed to the host since `baseRevision`, oldest
+   * first, whose saves this device never saw confirmed. Only a session that
+   * merges keeps them.
+   */
+  offered?: OfferedRevision[];
 }
+export interface OfferedRevision {
+  id: string;
+  revision: string;
+  digest: string;
+  /**
+   * The host answered that it didn't take it; without an answer it may have.
+   * Kept even so, because a connection that resends a save turns one that
+   * landed into a conflict.
+   */
+  refused?: boolean;
+}
+/** Each sync reads before it writes, so only the newest few could still turn up on the host. */
+const MAX_OFFERED = 32;
 type RevisionProof = Pick<
   StoredRevision,
-  "revision" | "envelope" | "chunkHashes"
+  "revision" | "envelope" | "chunkHashes" | "encryptedBlobs"
 >;
-function encryptedBase(value: RevisionProof, cid: string) {
-  return {
-    cid,
-    revision: value.revision,
-    envelope: { ...value.envelope },
-    chunkHashes: value.chunkHashes?.slice(),
-  };
-}
 interface HistoryRevision extends StoredRevision {
   historyId: string;
   order: number;
@@ -65,6 +77,8 @@ function encryptedBytes(entry: StoredRevision) {
 
 /** Where a holder's local databases live, when not under the defaults. */
 export interface VaultStorage {
+  /** Whose vaults they are; NOTE's unless set. */
+  app?: VaultApp;
   /**
    * Keeps holders that share an origin, such as two plugin vaults in one
    * app, from sharing one outbox: a linked device's recipient id. Passkey
@@ -89,15 +103,22 @@ export function databaseName(
   vault: string,
   epoch: number,
   namespace?: string,
+  { databasePrefix }: VaultApp = NOTE_APP,
 ): string {
   if ([owner, vault, namespace ?? ""].some((part) => part.includes("#")))
     throw new Error("Invalid vault database name");
   const name =
     epoch > 1
-      ? `flow-note:${owner}:${vault}:${epoch}`
-      : `flow-note:${owner}:${vault}`;
+      ? `${databasePrefix}:${owner}:${vault}:${epoch}`
+      : `${databasePrefix}:${owner}:${vault}`;
   return namespace ? `${name}#${namespace}` : name;
 }
+const nameIn = (
+  storage: VaultStorage | undefined,
+  owner: string,
+  vault: string,
+  epoch: number,
+) => databaseName(owner, vault, epoch, storage?.namespace, storage?.app);
 const dexieDependencies = (storage?: VaultStorage) =>
   storage?.indexedDB && {
     indexedDB: storage.indexedDB.factory,
@@ -109,15 +130,13 @@ async function storedEpochs(
   vault: string,
   storage?: VaultStorage,
 ): Promise<number[]> {
-  const first = databaseName(owner, vault, 1);
+  const first = databaseName(owner, vault, 1, undefined, storage?.app);
   return (await vaultDatabaseNames(storage))
     .flatMap((name) => {
       const epoch = name.startsWith(`${first}:`)
         ? Number.parseInt(name.slice(first.length + 1), 10)
         : 1;
-      return name === databaseName(owner, vault, epoch, storage?.namespace)
-        ? [epoch]
-        : [];
+      return name === nameIn(storage, owner, vault, epoch) ? [epoch] : [];
     })
     .sort((a, b) => b - a);
 }
@@ -127,12 +146,12 @@ async function databaseExists(
   epoch: number,
   storage?: VaultStorage,
 ): Promise<boolean> {
-  const name = databaseName(owner, vault, epoch, storage?.namespace);
+  const name = nameIn(storage, owner, vault, epoch);
   const factory = storage?.indexedDB?.factory;
   if (!factory) return Dexie.exists(name);
   return (await factory.databases()).some((info) => info.name === name);
 }
-/** Names of the vault databases in `storage`'s IndexedDB, or Dexie's default one. */
+/** Names of one app's vault databases in `storage`'s IndexedDB, or Dexie's default one. */
 export async function vaultDatabaseNames(
   storage?: VaultStorage,
 ): Promise<string[]> {
@@ -142,7 +161,8 @@ export async function vaultDatabaseNames(
         info.name ? [info.name] : [],
       )
     : await Dexie.getDatabaseNames();
-  return names.filter((name) => name.startsWith("flow-note:"));
+  const { databasePrefix } = storage?.app ?? NOTE_APP;
+  return names.filter((name) => name.startsWith(`${databasePrefix}:`));
 }
 /** Deletes one vault database by name from `storage`'s IndexedDB, or Dexie's default one. */
 export async function deleteVaultDatabase(
@@ -229,10 +249,11 @@ export async function retireEarlierEpochs(
 export async function deleteVaultDatabases(
   owner: string,
   vault: string,
+  storage?: VaultStorage,
 ): Promise<void> {
   await Promise.all(
-    (await storedEpochs(owner, vault)).map((epoch) =>
-      deleteVaultDatabase(databaseName(owner, vault, epoch)),
+    (await storedEpochs(owner, vault, storage)).map((epoch) =>
+      deleteVaultDatabase(nameIn(storage, owner, vault, epoch), storage),
     ),
   );
 }
@@ -270,7 +291,7 @@ export async function strandedEdits(
     return new Blob(
       [
         JSON.stringify({
-          format: "flow-note-unsynced",
+          format: `${(storage?.app ?? NOTE_APP).databasePrefix}-unsynced`,
           did: owner,
           vault,
           epoch,
@@ -330,11 +351,17 @@ export class VaultDatabase extends Dexie {
    * across restarts, until the host has it again or the two were reconciled.
    */
   ahead!: Table<{ id: string }, string>;
-  constructor(owner: string, vault: string, epoch = 1, storage?: VaultStorage) {
-    super(
-      databaseName(owner, vault, epoch, storage?.namespace),
-      dexieDependencies(storage),
-    );
+  /** A waiting edit also keeps what only a merge needs: the chunks of the revision it was made on, and what was `offered`. */
+  readonly merges: boolean;
+  constructor(
+    owner: string,
+    vault: string,
+    epoch = 1,
+    storage?: VaultStorage,
+    merges = false,
+  ) {
+    super(nameIn(storage, owner, vault, epoch), dexieDependencies(storage));
+    this.merges = merges;
     this.version(1).stores({
       items: "id",
       outbox: "id",
@@ -439,6 +466,19 @@ export class VaultDatabase extends Dexie {
     Dexie.on("storagemutated", changed);
     return () => Dexie.on("storagemutated").unsubscribe(changed);
   }
+  private encryptedBase(
+    value: RevisionProof,
+    cid: string,
+  ): PendingWrite["baseRevision"] {
+    const base = {
+      cid,
+      revision: value.revision,
+      envelope: { ...value.envelope },
+      chunkHashes: value.chunkHashes?.slice(),
+    };
+    if (!this.merges) return base;
+    return { ...base, encryptedBlobs: value.encryptedBlobs?.slice() };
+  }
   async save(
     value: Omit<StoredRevision, "sequence">,
     expectedSequence: number | null,
@@ -461,11 +501,11 @@ export class VaultDatabase extends Dexie {
           throw new StaleWriteError("Concurrent local edit during sync");
         let base: PendingWrite["baseRevision"];
         if (value.baseCid !== null) {
-          if (rebase) base = encryptedBase(rebase.revision, value.baseCid);
+          if (rebase) base = this.encryptedBase(rebase.revision, value.baseCid);
           else if (pending?.baseCid === value.baseCid)
             base = pending.baseRevision;
           else if (!pending && previous?.baseCid === value.baseCid)
-            base = encryptedBase(previous, value.baseCid);
+            base = this.encryptedBase(previous, value.baseCid);
         }
         const next = { ...value, sequence: (previous?.sequence ?? 0) + 1 };
         await this.items.put({ ...next });
@@ -473,6 +513,8 @@ export class VaultDatabase extends Dexie {
           ...next,
           queuedAt: Date.now(),
           baseRevision: base,
+          // A rebase replaces a revision read since, and no save made before it can land any more.
+          ...(pending?.offered && !rebase && { offered: pending.offered }),
         });
         if (previous && retainHistory) await this.retainHistory(previous);
         return next;
@@ -516,6 +558,67 @@ export class VaultDatabase extends Dexie {
     }
     await this.historyState.put(state);
   }
+  /** Notes, before a save, what it hands to the host, so a save whose answer is lost is known when the host shows it. Resolves with those no earlier save may have landed. */
+  async offer(revisions: OfferedRevision[]): Promise<OfferedRevision[]> {
+    if (!this.merges) return [];
+    return this.transaction("rw", this.outbox, async () => {
+      const added: OfferedRevision[] = [];
+      for (const revision of revisions) {
+        const offered = (await this.outbox.get(revision.id))?.offered ?? [];
+        const again = offered.find(({ digest }) => digest === revision.digest);
+        if (again && !again.refused) continue;
+        added.push(revision);
+        const next = [...offered.filter((entry) => entry !== again), revision];
+        if (next.length > MAX_OFFERED)
+          next.splice(
+            Math.max(
+              0,
+              next.findIndex((entry) => entry.refused),
+            ),
+            1,
+          );
+        await this.outbox.update(revision.id, { offered: next });
+      }
+      return added;
+    });
+  }
+  /** The host answered that it took none of `revisions`. */
+  async refuse(revisions: OfferedRevision[]): Promise<void> {
+    if (!revisions.length) return;
+    const refused = new Set(revisions.map(({ digest }) => digest));
+    await this.transaction("rw", this.outbox, async () => {
+      for (const { id } of revisions) {
+        const offered = (await this.outbox.get(id))?.offered;
+        if (offered)
+          await this.outbox.update(id, {
+            offered: offered.map((entry) =>
+              refused.has(entry.digest) ? { ...entry, refused: true } : entry,
+            ),
+          });
+      }
+    });
+  }
+  /** Puts the waiting edit on top of `held`, which the host shows and this device offered it: the answer to that save was lost. False when it wasn't offered. */
+  async takeOffered(held: StoredRevision, digest: string): Promise<boolean> {
+    return this.transaction(
+      "rw",
+      [this.items, this.outbox, this.published, this.ahead],
+      async () => {
+        const pending = await this.outbox.get(held.id);
+        if (!pending?.offered?.some((offer) => offer.digest === digest))
+          return false;
+        await this.acknowledge(
+          held.id,
+          held.revision,
+          held.baseCid ?? held.revision,
+          held,
+        );
+        await this.published.put({ digest });
+        await this.ahead.delete(held.id);
+        return true;
+      },
+    );
+  }
   async acknowledge(
     id: string,
     revision: string,
@@ -533,9 +636,13 @@ export class VaultDatabase extends Dexie {
           throw new Error(
             "Published revision proof required for pending edits",
           );
+        const taken =
+          pending.offered?.findIndex((offer) => offer.revision === revision) ??
+          -1;
         await this.outbox.update(id, {
           baseCid: cid,
-          baseRevision: encryptedBase(published, cid),
+          baseRevision: this.encryptedBase(published, cid),
+          ...(pending.offered && { offered: pending.offered.slice(taken + 1) }),
         });
       }
       await this.items.update(id, { baseCid: cid });

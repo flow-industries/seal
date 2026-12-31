@@ -45,7 +45,7 @@ import { type SnapshotEntry, snapshotRemote } from "../sync/vault-snapshot.ts";
 import {
   readVerifiedVaultRoot,
   type VaultRecord,
-  vaultRecordSchema,
+  vaultSchemas,
 } from "../sync/vault-transport.ts";
 import { createSession, type SessionServices } from "../vault/session.ts";
 import {
@@ -56,6 +56,7 @@ import {
   type VaultStorage,
 } from "../vault/storage.ts";
 import { localRuntime } from "./local-runtime.ts";
+import { NOTE_APP, type VaultApp } from "./profile.ts";
 import { passkeyLabel, recoveryLabel } from "./recipients.ts";
 import {
   AccessRemovedError,
@@ -154,6 +155,12 @@ function matchesCheckpoint(
 export const lastCheckpoint = (checkpoint: CheckpointPolicy | null) =>
   checkpoint && !("resetCandidates" in checkpoint) ? checkpoint : null;
 interface VaultPort<Identity> {
+  /**
+   * Whose vault this port opens; NOTE's unless set. It decides the record
+   * type, recovery file, local databases and wording of the whole unlock. The
+   * port's own transports, reader and server client take it separately.
+   */
+  app?: VaultApp;
   current(): Identity | null;
   dispose?(): void;
   /**
@@ -166,7 +173,7 @@ interface VaultPort<Identity> {
   /** The preview planner and search index the app lends each session it opens. */
   services?: SessionServices;
   /** Where this holder's local database lives (`SessionOptions.storage`). */
-  storage?: VaultStorage;
+  storage?: Omit<VaultStorage, "app">;
   runtime?(
     session: ReturnType<typeof createSession>,
     key: Uint8Array,
@@ -408,13 +415,17 @@ const labelledPasskey = (recipient: VaultRecipient, label?: string) => ({
   ...recipient,
   label: label ?? passkeyLabel(recipient.id),
 });
+/** Whether `file` was made for this account in this app: one from another app would give two vaults the same id and recovery key. */
+const recovers = (file: RecoveryFile, did: string, app: VaultApp) =>
+  file.did === did && file.format === app.recoveryFormat;
 /** The admin a saved recovery file stands for, in the vault it was made for and no other. */
 export async function recoveryRecipient(
   file: RecoveryFile,
   did: string,
   vault: string,
+  app: VaultApp = NOTE_APP,
 ): Promise<VaultRecipient> {
-  if (file.did !== did || file.vault !== vault)
+  if (!recovers(file, did, app) || file.vault !== vault)
     throw new Error("Recovery belongs to another vault");
   const seed = await recoverySeed(file);
   try {
@@ -434,6 +445,7 @@ async function createdState(
   did: string,
   file: RecoveryFile,
   admin: AccessSigner,
+  app?: VaultApp,
 ): Promise<VerifiedVault> {
   return signedState(
     key,
@@ -443,7 +455,7 @@ async function createdState(
       sequence: 1,
       recipients: [
         labelledPasskey(admin.recipient),
-        await recoveryRecipient(file, did, file.vault),
+        await recoveryRecipient(file, did, file.vault, app),
       ],
       signer: admin,
     },
@@ -574,8 +586,10 @@ async function openRecovery(
   checkpoint: CheckpointPolicy | null,
   file: RecoveryFile,
   guard: () => void,
+  app: VaultApp = NOTE_APP,
 ): Promise<{ key: Uint8Array; verified: VerifiedVault; signer: AccessSigner }> {
-  if (file.did !== did) throw new Error("Recovery belongs to another vault");
+  if (!recovers(file, did, app))
+    throw new Error("Recovery belongs to another vault");
   const seed = await recoverySeed(file);
   let signingKey: Uint8Array | undefined;
   let key: Uint8Array | undefined;
@@ -659,6 +673,7 @@ async function recoverWithSeed(
     checkpoint,
     file,
     guard,
+    port.app,
   );
   let kept = false;
   try {
@@ -837,7 +852,7 @@ async function requestedRecipient(request: RecipientRequest, did: string) {
  * signed. Undefined when it can't be read or verified, so nobody can tell.
  */
 async function listedAfterLostAnswer(
-  port: Pick<UnlockPort, "readHeader" | "checkpoint">,
+  port: Pick<UnlockPort, "readHeader" | "checkpoint" | "app">,
   key: Uint8Array,
   did: string,
   recipient: VaultRecipient,
@@ -896,7 +911,7 @@ export async function addVaultRecipient(
     const remote = await readRemoteHeader(port, guard);
     const checkpoint = await port.checkpoint();
     guard();
-    if (!remote) throw new VaultMissingError(!!checkpoint);
+    if (!remote) throw new VaultMissingError(!!checkpoint, port.app);
     const earlier = assertTrustedPin(checkpoint);
     answer = await answeringPasskey(port, did, guard);
     const { admin } = answer;
@@ -1015,23 +1030,25 @@ export async function addVaultRecipient(
   }
 }
 /** The version in the host's answer isn't authenticated, so for a device that pinned the current format an outdated record is a rollback. */
-function refuseRollback(checkpoint: CheckpointPolicy | null) {
+function refuseRollback(checkpoint: CheckpointPolicy | null, app?: VaultApp) {
   if (lastCheckpoint(checkpoint)?.pinned.format === ACCESS_FORMAT)
-    throw new VaultRolledBackError();
+    throw new VaultRolledBackError(app);
 }
 /** The account's record, or null when it has none. Throws `VaultOutdatedError` for one nothing opens any more, or `VaultRolledBackError` when this device pinned a newer one. */
 export async function readRemoteHeader(
-  port: Pick<VaultPort<unknown>, "readHeader" | "checkpoint">,
+  port: Pick<VaultPort<unknown>, "readHeader" | "checkpoint" | "app">,
   guard: () => void,
 ) {
   const remote = await port.readHeader().catch(async (error) => {
     if (error instanceof VaultOutdatedError)
-      refuseRollback(await port.checkpoint());
+      refuseRollback(await port.checkpoint(), port.app);
     throw error;
   });
   guard();
   if (remote) {
-    remote.header = vaultRecordSchema.parse(remote.header);
+    remote.header = vaultSchemas(port.app ?? NOTE_APP).record.parse(
+      remote.header,
+    );
     if (!remote.cid || remote.cid.length > 512)
       throw new Error("Invalid vault header CID");
   }
@@ -1058,19 +1075,20 @@ export async function openSession<Identity>(
   await port.saveCheckpoint(savedCheckpoint(state));
   guard();
   const { vault } = state;
-  const left = await retireEarlierEpochs(did, vault, state.epoch, port.storage);
+  const storage: VaultStorage = { ...port.storage, app: port.app };
+  const left = await retireEarlierEpochs(did, vault, state.epoch, storage);
   const stranded = left && {
     count: left.count,
-    download: () => strandedEdits(did, vault, left.epoch, port.storage),
+    download: () => strandedEdits(did, vault, left.epoch, storage),
     discard: () =>
       deleteVaultDatabase(
-        databaseName(did, vault, left.epoch, port.storage?.namespace),
-        port.storage,
+        databaseName(did, vault, left.epoch, storage.namespace, port.app),
+        storage,
       ),
   };
   const session = createSession({
     ...port.services,
-    storage: port.storage,
+    storage,
     owner: did,
     vault,
     key,
@@ -1120,7 +1138,7 @@ async function startOver(
   if (!replacement) throw new Error("Reset unavailable");
   const checkpoint = await port.checkpoint();
   guard();
-  if (replacement.replaces === "outdated") refuseRollback(checkpoint);
+  if (replacement.replaces === "outdated") refuseRollback(checkpoint, port.app);
   // The new notepad takes its id from the file, and may not share the old one's local database.
   if (lastCheckpoint(checkpoint)?.vault === recovery.vault)
     throw new Error("Recovery belongs to another vault");
@@ -1147,7 +1165,7 @@ async function startOver(
     }
     guard();
     key = await createVaultKey();
-    const state = await createdState(key, did, recovery, admin);
+    const state = await createdState(key, did, recovery, admin, port.app);
     guard();
     await replacement.publish(key, state);
     replaced = true;
@@ -1208,6 +1226,7 @@ async function openWithFile(
     checkpoint,
     file,
     guard,
+    port.app,
   );
   try {
     const endorser = signerOf(signer.recipient, signer.privateKey);
@@ -1281,12 +1300,13 @@ export async function unlockVault(
     const checkpoint = await port.checkpoint();
     guard();
     if (!remote) {
-      if (checkpoint || !setup) throw new VaultMissingError(!!checkpoint);
+      if (checkpoint || !setup)
+        throw new VaultMissingError(!!checkpoint, port.app);
       answer = await answeringPasskey(port, did, guard);
       const key = await createVaultKey();
       opened = {
         key,
-        state: await createdState(key, did, setup, answer.admin),
+        state: await createdState(key, did, setup, answer.admin, port.app),
         entries: [],
       };
       guard();
@@ -1311,6 +1331,7 @@ export async function unlockVault(
           checkpoint,
           recovery,
           guard,
+          port.app,
         );
         preview.key.fill(0);
         preview.signer.privateKey.fill(0);
@@ -1360,7 +1381,7 @@ async function seedVault(port: SeedUnlockPort, seed: Uint8Array) {
   }
   const checkpoint = await port.checkpoint();
   guard();
-  if (!remote) throw new VaultMissingError(!!checkpoint);
+  if (!remote) throw new VaultMissingError(!!checkpoint, port.app);
   if (!lastCheckpoint(checkpoint))
     throw new Error("Vault access isn't pinned on this device");
   // Only the id and box key locate this holder's slot, so any seed kind yields the same reference.
