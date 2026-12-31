@@ -1,20 +1,14 @@
 import { z } from "zod";
+import { NOTE_APP, type VaultApp } from "../app/profile.ts";
 import { VaultOutdatedError } from "../app/runtime.ts";
 import { CHUNK_BYTES } from "../crypto/container.ts";
 import {
-  outdatedVaultSchema,
   type StoredVault,
-  storedVaultSchema,
   type VaultReader,
+  vaultSchemas,
 } from "../sync/vault-transport.ts";
 import { type Answer, answered, parsed, send, within } from "./http.ts";
-import {
-  NoteError,
-  type NoteFetch,
-  VAULT_COLLECTION,
-  VAULT_RKEY,
-  vaultUri,
-} from "./types.ts";
+import { NoteError, type NoteFetch, VAULT_RKEY, vaultUri } from "./types.ts";
 
 const PLC_DIRECTORY = "https://plc.directory";
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
@@ -113,8 +107,11 @@ const xrpcError = z.object({ error: z.string() });
  */
 export function publicVault(
   did: string,
-  options: PdsOptions = {},
+  options: PdsOptions & { app?: VaultApp } = {},
 ): VaultReader {
+  const app = options.app ?? NOTE_APP;
+  const uri = vaultUri(did, app);
+  const schemas = vaultSchemas(app);
   const fetcher = fetcherOf(options);
   let host: Promise<string> | undefined;
   async function query(
@@ -137,16 +134,15 @@ export function publicVault(
     async read(signal): Promise<StoredVault | null> {
       const answer = await query(
         "com.atproto.repo.getRecord",
-        { repo: did, collection: VAULT_COLLECTION, rkey: VAULT_RKEY },
+        { repo: did, collection: app.collection, rkey: VAULT_RKEY },
         within(READ_TIMEOUT_MS, signal),
       );
       if (answer.response.ok) {
-        const outdated = parsed(answer.bytes, outdatedVaultSchema);
-        if (outdated?.uri === vaultUri(did))
-          throw new VaultOutdatedError(outdated.cid);
-        const stored = answered(answer, storedVaultSchema);
-        if (stored.uri !== vaultUri(did))
-          throw new NoteError("INVALID_RESPONSE", 502);
+        const outdated = parsed(answer.bytes, schemas.outdated);
+        if (outdated?.uri === uri)
+          throw new VaultOutdatedError(outdated.cid, app);
+        const stored = answered(answer, schemas.stored);
+        if (stored.uri !== uri) throw new NoteError("INVALID_RESPONSE", 502);
         return stored;
       }
       // Only this answer means there is no vault; any other refusal, such as a missing or paused account, must not start a new one.

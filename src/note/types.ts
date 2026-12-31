@@ -1,13 +1,14 @@
 import { z } from "zod";
+import { NOTE_APP, type VaultApp } from "../app/profile.ts";
 import { encoded32, encodedBoxKey } from "../crypto/slots.ts";
 
 /** Where NOTE runs, unless a caller names its own. */
-export const NOTE_HOST = "https://note.flow.talk";
+export const NOTE_HOST = NOTE_APP.host;
 /** The one record a vault lives in, on the person's own server. */
-export const VAULT_COLLECTION = "industries.flow.note.vault";
+export const VAULT_COLLECTION = NOTE_APP.collection;
 export const VAULT_RKEY = "vault";
-export const vaultUri = (did: string) =>
-  `at://${did}/${VAULT_COLLECTION}/${VAULT_RKEY}`;
+export const vaultUri = (did: string, app: VaultApp = NOTE_APP) =>
+  `at://${did}/${app.collection}/${VAULT_RKEY}`;
 
 /** What a JSON request may carry besides a vault record. */
 export type RequestFields = Readonly<Record<string, string | null | true>>;
@@ -81,8 +82,8 @@ export class NoteError extends Error {
   }
 }
 
-export const DEVICE_ACCESS_PREFIX = "fnd_";
-export const DEVICE_REFRESH_PREFIX = "fndr_";
+export const DEVICE_ACCESS_PREFIX = NOTE_APP.tokens.access;
+export const DEVICE_REFRESH_PREFIX = NOTE_APP.tokens.refresh;
 export const deviceKindSchema = z.enum(["device", "agent"]);
 export type DeviceKind = z.infer<typeof deviceKindSchema>;
 /** What a device submits to start linking; every binary field is unpadded base64url. */
@@ -103,13 +104,16 @@ export const deviceAuthorizationSchema = z.object({
   expiresIn: z.number().int().positive(),
 });
 export type DeviceAuthorization = z.infer<typeof deviceAuthorizationSchema>;
-export const deviceTokensSchema = z.object({
-  accessToken: z.string().startsWith(DEVICE_ACCESS_PREFIX),
-  refreshToken: z.string().startsWith(DEVICE_REFRESH_PREFIX),
-  expiresIn: z.number().positive(),
-  deviceId: z.string().min(1),
-  did: z.string().startsWith("did:"),
-});
+/** The tokens one app's server issues; another app's are refused. */
+export const deviceTokensSchemaOf = ({ tokens }: Pick<VaultApp, "tokens">) =>
+  z.object({
+    accessToken: z.string().startsWith(tokens.access),
+    refreshToken: z.string().startsWith(tokens.refresh),
+    expiresIn: z.number().positive(),
+    deviceId: z.string().min(1),
+    did: z.string().startsWith("did:"),
+  });
+export const deviceTokensSchema = deviceTokensSchemaOf(NOTE_APP);
 /** The credentials a device keeps; `accessExpiresAt` is epoch milliseconds on its own clock. */
 export interface DeviceCredentials {
   accessToken: string;

@@ -4,7 +4,9 @@
  * without a server. Synthetic keys only; nothing here is for production.
  * The types below are the kit's whole supported surface.
  */
+import type { VaultApp } from "../app/profile.ts";
 import type { LinkPrompt } from "../device/client.ts";
+import type { VaultFiles } from "../vault/files.ts";
 import * as kit from "./kit.ts";
 
 export { TEST_DID, TEST_HOST, TEST_VAULT_URI } from "./kit.ts";
@@ -42,6 +44,8 @@ export interface AdminNotepad {
   read(): Promise<{ notes: AdminNote[]; folders: string[] }>;
   /** Saves as the passkey typed it: the admin signs it, so its MDX runs on the devices that passkey linked. */
   save(note: AdminNote): Promise<void>;
+  /** The vault as opaque files, for an app that stores no notes. */
+  readonly files: VaultFiles;
   sync(): Promise<void>;
   lock(): void;
 }
@@ -59,9 +63,9 @@ function browserOf(admin: AdminBrowser): kit.AdminBrowser {
   return browser;
 }
 
-/** A fresh server and host, holding no vault until `adminBrowser` creates one. */
-export function fakeNote(): FakeNote {
-  const note = kit.fakeNote();
+/** A fresh server and host, holding no vault until `adminBrowser` creates one. `app` names another app than NOTE; give the device the same one. */
+export function fakeNote(app?: VaultApp): FakeNote {
+  const note = kit.fakeNote(app);
   const handle: FakeNote = {
     fetch: note.fetch,
     violations: note.violations,
@@ -99,6 +103,7 @@ export async function openAdminVault(
 ): Promise<AdminNotepad> {
   const runtime = await kit.openAdminVault(browserOf(admin));
   return {
+    files: runtime.files,
     read: () => runtime.read(),
     async save(note) {
       await runtime.save(note);

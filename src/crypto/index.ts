@@ -1,5 +1,6 @@
 import sodium from "libsodium-wrappers-sumo";
 import { z } from "zod";
+import { NOTE_APP, type VaultApp } from "../app/profile.ts";
 
 export interface CryptoContext {
   did: string;
@@ -34,7 +35,8 @@ export function parseEnvelope(bytes: Uint8Array): Envelope {
 }
 /** The seed of a `recovery` admin recipient; it opens its own slot in every epoch until that recipient is revoked. */
 export interface RecoveryFile {
-  format: "flow-note-recovery";
+  /** `VaultApp.recoveryFormat` of the app it was made for; no other app takes it. */
+  format: string;
   version: 2;
   did: string;
   vault: string;
@@ -150,12 +152,13 @@ export const decrypt = (
 export async function createRecoverySeed(
   did: string,
   vault: string,
+  app: VaultApp = NOTE_APP,
 ): Promise<{ seed: Uint8Array; file: RecoveryFile }> {
   const seed = await createVaultKey();
   return {
     seed,
     file: {
-      format: "flow-note-recovery",
+      format: app.recoveryFormat,
       version: 2,
       did,
       vault,

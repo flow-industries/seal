@@ -1,4 +1,5 @@
 import sodium from "libsodium-wrappers-sumo";
+import { NOTE_APP, type VaultApp } from "../app/profile.ts";
 import {
   type NoteView,
   type StrandedEdits,
@@ -45,7 +46,6 @@ import {
   type DeviceCredentialStore,
   type DeviceKind,
   type DeviceRequest,
-  NOTE_HOST,
   NoteError,
 } from "../note/types.ts";
 import {
@@ -54,17 +54,16 @@ import {
   type VaultRecord,
   VaultTransport,
 } from "../sync/vault-transport.ts";
-import {
-  type AssetSummary,
-  ChangedElsewhereError,
-  type MoveOptions,
-  type RevisionBase,
-  type TrustLoss,
-  type VaultSession,
+import { NoteChangedError, swapped } from "../vault/files.ts";
+import type {
+  AssetSummary,
+  MoveOptions,
+  RevisionBase,
+  TrustLoss,
+  VaultSession,
 } from "../vault/session.ts";
 import {
   deleteVaultDatabase,
-  StaleWriteError,
   type VaultStorage,
   vaultDatabaseNames,
 } from "../vault/storage.ts";
@@ -86,11 +85,17 @@ export interface DeviceCheckpointStore {
 }
 export interface DeviceOptions extends PdsOptions {
   /**
-   * NOTE's origin: its server links this device and saves for it, and its
-   * link page approves it. `https://note.flow.talk` unless set. It must be
+   * Whose vault this device opens, such as `PLOT_APP`; NOTE's unless set. Link
+   * and open with the same one, and give each app its own seed, credentials
+   * and checkpoint.
+   */
+  app?: VaultApp;
+  /**
+   * The app's origin: its server links this device and saves for it, and its
+   * link page approves it. `VaultApp.host` unless set. It must be
    * `https:`, or `http:` on `localhost`, `127.0.0.1` or `[::1]`, with no
    * credentials, path, query or fragment; anything else is refused with
-   * `INVALID_NOTE_HOST` before any request.
+   * `INVALID_NOTE_HOST`, naming the app, before any request.
    */
   host?: string;
   credentials: DeviceCredentialStore;
@@ -274,7 +279,7 @@ export interface DeviceVault {
  */
 export async function deleteDeviceStorage(
   seed: Uint8Array,
-  options: Pick<DeviceOptions, "indexedDB"> = {},
+  options: Pick<DeviceOptions, "app" | "indexedDB"> = {},
 ): Promise<void> {
   const storage = await deviceStorage(seed, options);
   const suffix = `#${storage.namespace}`;
@@ -284,41 +289,43 @@ export async function deleteDeviceStorage(
 /** A seed's own databases, named by its recipient id; passkey sessions never carry one. */
 async function deviceStorage(
   seed: Uint8Array,
-  options: Pick<DeviceOptions, "indexedDB">,
+  options: Pick<DeviceOptions, "app" | "indexedDB">,
 ): Promise<VaultStorage & { namespace: string }> {
   return {
+    app: options.app,
     namespace: (await createSeedRecipient(seed, "device")).id,
     ...(options.indexedDB && { indexedDB: options.indexedDB }),
   };
 }
-/**
- * A save named no revision of an existing note that this device can place,
- * so it can't tell the person's edit from a stale copy: read the note again
- * and reapply the edit.
- */
-export class NoteChangedError extends Error {
-  constructor() {
-    super("This note changed. Read it again.");
-  }
-}
-export const INVALID_NOTE_HOST =
-  "NOTE's address must be an https origin, or http on this machine.";
+
+export { NoteChangedError };
+
+const invalidHost = ({ name }: VaultApp) =>
+  `${name}'s address must be an https origin, or http on this machine.`;
+export const INVALID_NOTE_HOST = invalidHost(NOTE_APP);
 /** Where this device's requests go, with its host checked. */
 function clientOf({
-  host = NOTE_HOST,
+  app = NOTE_APP,
+  host = app.host,
   fetch,
   plcUrl,
-}: Pick<DeviceOptions, "host" | "fetch" | "plcUrl">): DeviceClientOptions {
+}: Pick<
+  DeviceOptions,
+  "app" | "host" | "fetch" | "plcUrl"
+>): DeviceClientOptions {
   const origin = bareOrigin(host, true);
-  if (!origin) throw new Error(INVALID_NOTE_HOST);
-  return { host: origin, fetch, plcUrl };
+  if (!origin) throw new Error(invalidHost(app));
+  return { app, host: origin, fetch, plcUrl };
 }
 /**
  * Unlinks this device at NOTE's server, so its tokens stop at once. Its
  * entry stays in the notepad's access list until someone removes it there.
  */
 export async function unlinkDevice(
-  options: Pick<DeviceOptions, "host" | "fetch" | "plcUrl" | "credentials">,
+  options: Pick<
+    DeviceOptions,
+    "app" | "host" | "fetch" | "plcUrl" | "credentials"
+  >,
 ): Promise<void> {
   await revokeOwnDevice(clientOf(options), options.credentials);
 }
@@ -559,7 +566,7 @@ export async function linkDevice(
         if (interrupted(error)) return undefined;
         throw error;
       });
-      if (record === null) throw new VaultMissingError(false);
+      if (record === null) throw new VaultMissingError(false, client.app);
       const checkpoint =
         record &&
         (await handedCheckpoint(record, seed, credentials.did, secret));
@@ -599,11 +606,8 @@ export async function openDeviceVault(
 ): Promise<DeviceVault> {
   const credentials = await options.credentials.read();
   if (!credentials) throw new Error("This device isn't linked");
-  const rpc = deviceVaultRpc(
-    clientOf(options),
-    credentials.did,
-    options.credentials,
-  );
+  const client = clientOf(options);
+  const rpc = deviceVaultRpc(client, credentials.did, options.credentials);
   const own = await createSeedRecipient(seed, "device");
   const runners = (await options.checkpoints.read())?.runners ?? [];
   // The pin moves with newer statements; who may run MDX here stays the passkey that linked it.
@@ -618,6 +622,7 @@ export async function openDeviceVault(
   };
   let opened: FencedVault | undefined;
   const port: SeedUnlockPort = {
+    app: client.app,
     current: () => ({
       did: credentials.did,
       recipientId: own.id,
@@ -633,6 +638,7 @@ export async function openDeviceVault(
     storage: await deviceStorage(seed, options),
     runtime(session, key, state) {
       const transport = new VaultTransport(rpc, {
+        app: client.app,
         key,
         did: credentials.did,
         ...state,
@@ -666,19 +672,6 @@ const baseOf = (
   { revision, digest }: { revision?: string; digest?: string },
   { current }: WriteOptions,
 ) => (revision && digest ? { revision, digest, current } : undefined);
-/** A compare-and-swap write that lost its race reads, to the caller, as any other changed note. */
-async function swapped<T>(current: boolean, write: () => Promise<T>) {
-  try {
-    return await write();
-  } catch (error) {
-    if (
-      error instanceof ChangedElsewhereError ||
-      (current && error instanceof StaleWriteError)
-    )
-      throw new NoteChangedError();
-    throw error;
-  }
-}
 /** A device vault, and the fence its operations run through: refused once `stop()` began, and awaited by it. */
 interface FencedVault {
   vault: DeviceVault;

@@ -1,5 +1,6 @@
 import sodium from "libsodium-wrappers-sumo";
 import { z } from "zod";
+import { NOTE_APP, type VaultApp } from "../app/profile.ts";
 import { encoded64, type VaultRecipient } from "./access.ts";
 import type { Envelope } from "./index.ts";
 import { encoded32 } from "./slots.ts";
@@ -188,10 +189,13 @@ export async function revisionWriter(
   context: EntryContext,
   authority: EntryAuthority,
   runners: RunPolicy,
+  app: VaultApp = NOTE_APP,
 ): Promise<string> {
   const signer = authority && (await entrySigner(entry, context, authority));
   if (!signer)
-    return entry.author ? "a signer NOTE can’t verify" : "an unknown writer";
+    return entry.author
+      ? `a signer ${app.name} can’t verify`
+      : "an unknown writer";
   return signer.role === "admin" && !confirmed(signer, runners)
     ? HELD_WRITER
     : writerOf(signer);

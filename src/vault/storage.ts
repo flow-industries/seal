@@ -1,5 +1,6 @@
 import Dexie, { type ObservabilitySet, type Table } from "dexie";
 import { z } from "zod";
+import { NOTE_APP, type VaultApp } from "../app/profile.ts";
 import type { EntryAuthor } from "../crypto/authorship.ts";
 import type { Envelope } from "../crypto/index.ts";
 import { encodeBlob } from "../sync/vault-snapshot.ts";
@@ -65,6 +66,8 @@ function encryptedBytes(entry: StoredRevision) {
 
 /** Where a holder's local databases live, when not under the defaults. */
 export interface VaultStorage {
+  /** Whose vaults they are; NOTE's unless set. */
+  app?: VaultApp;
   /**
    * Keeps holders that share an origin, such as two plugin vaults in one
    * app, from sharing one outbox: a linked device's recipient id. Passkey
@@ -89,15 +92,22 @@ export function databaseName(
   vault: string,
   epoch: number,
   namespace?: string,
+  { databasePrefix }: VaultApp = NOTE_APP,
 ): string {
   if ([owner, vault, namespace ?? ""].some((part) => part.includes("#")))
     throw new Error("Invalid vault database name");
   const name =
     epoch > 1
-      ? `flow-note:${owner}:${vault}:${epoch}`
-      : `flow-note:${owner}:${vault}`;
+      ? `${databasePrefix}:${owner}:${vault}:${epoch}`
+      : `${databasePrefix}:${owner}:${vault}`;
   return namespace ? `${name}#${namespace}` : name;
 }
+const nameIn = (
+  storage: VaultStorage | undefined,
+  owner: string,
+  vault: string,
+  epoch: number,
+) => databaseName(owner, vault, epoch, storage?.namespace, storage?.app);
 const dexieDependencies = (storage?: VaultStorage) =>
   storage?.indexedDB && {
     indexedDB: storage.indexedDB.factory,
@@ -109,15 +119,13 @@ async function storedEpochs(
   vault: string,
   storage?: VaultStorage,
 ): Promise<number[]> {
-  const first = databaseName(owner, vault, 1);
+  const first = databaseName(owner, vault, 1, undefined, storage?.app);
   return (await vaultDatabaseNames(storage))
     .flatMap((name) => {
       const epoch = name.startsWith(`${first}:`)
         ? Number.parseInt(name.slice(first.length + 1), 10)
         : 1;
-      return name === databaseName(owner, vault, epoch, storage?.namespace)
-        ? [epoch]
-        : [];
+      return name === nameIn(storage, owner, vault, epoch) ? [epoch] : [];
     })
     .sort((a, b) => b - a);
 }
@@ -127,12 +135,12 @@ async function databaseExists(
   epoch: number,
   storage?: VaultStorage,
 ): Promise<boolean> {
-  const name = databaseName(owner, vault, epoch, storage?.namespace);
+  const name = nameIn(storage, owner, vault, epoch);
   const factory = storage?.indexedDB?.factory;
   if (!factory) return Dexie.exists(name);
   return (await factory.databases()).some((info) => info.name === name);
 }
-/** Names of the vault databases in `storage`'s IndexedDB, or Dexie's default one. */
+/** Names of one app's vault databases in `storage`'s IndexedDB, or Dexie's default one. */
 export async function vaultDatabaseNames(
   storage?: VaultStorage,
 ): Promise<string[]> {
@@ -142,7 +150,8 @@ export async function vaultDatabaseNames(
         info.name ? [info.name] : [],
       )
     : await Dexie.getDatabaseNames();
-  return names.filter((name) => name.startsWith("flow-note:"));
+  const { databasePrefix } = storage?.app ?? NOTE_APP;
+  return names.filter((name) => name.startsWith(`${databasePrefix}:`));
 }
 /** Deletes one vault database by name from `storage`'s IndexedDB, or Dexie's default one. */
 export async function deleteVaultDatabase(
@@ -229,10 +238,11 @@ export async function retireEarlierEpochs(
 export async function deleteVaultDatabases(
   owner: string,
   vault: string,
+  storage?: VaultStorage,
 ): Promise<void> {
   await Promise.all(
-    (await storedEpochs(owner, vault)).map((epoch) =>
-      deleteVaultDatabase(databaseName(owner, vault, epoch)),
+    (await storedEpochs(owner, vault, storage)).map((epoch) =>
+      deleteVaultDatabase(nameIn(storage, owner, vault, epoch), storage),
     ),
   );
 }
@@ -270,7 +280,7 @@ export async function strandedEdits(
     return new Blob(
       [
         JSON.stringify({
-          format: "flow-note-unsynced",
+          format: `${(storage?.app ?? NOTE_APP).databasePrefix}-unsynced`,
           did: owner,
           vault,
           epoch,
@@ -331,10 +341,7 @@ export class VaultDatabase extends Dexie {
    */
   ahead!: Table<{ id: string }, string>;
   constructor(owner: string, vault: string, epoch = 1, storage?: VaultStorage) {
-    super(
-      databaseName(owner, vault, epoch, storage?.namespace),
-      dexieDependencies(storage),
-    );
+    super(nameIn(storage, owner, vault, epoch), dexieDependencies(storage));
     this.version(1).stores({
       items: "id",
       outbox: "id",

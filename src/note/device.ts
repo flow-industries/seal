@@ -1,4 +1,5 @@
 import type { z } from "zod";
+import { NOTE_APP, type VaultApp } from "../app/profile.ts";
 import type { VaultTransportRpc } from "../sync/vault-transport.ts";
 import { type Answer, answered, refusal, send, within } from "./http.ts";
 import { type PdsOptions, publicVault } from "./pds.ts";
@@ -8,7 +9,7 @@ import {
   type DeviceCredentials,
   type DeviceRequest,
   deviceAuthorizationSchema,
-  deviceTokensSchema,
+  deviceTokensSchemaOf,
   NoteError,
   type RequestFields,
 } from "./types.ts";
@@ -21,7 +22,9 @@ const SLOW_DOWN_STEP_MS = 5000;
 const GRANT_TIMEOUT_MS = 20_000;
 
 export interface DeviceClientOptions extends PdsOptions {
-  /** NOTE's origin, already checked. */
+  /** Whose server `host` is; NOTE's unless set. */
+  app?: VaultApp;
+  /** The origin of the app's server, already checked. */
   host: string;
 }
 async function grant<T>(
@@ -44,7 +47,7 @@ async function grant<T>(
 function credentialsOf({
   expiresIn,
   ...tokens
-}: z.infer<typeof deviceTokensSchema>): DeviceCredentials {
+}: z.infer<ReturnType<typeof deviceTokensSchemaOf>>): DeviceCredentials {
   return { ...tokens, accessExpiresAt: Date.now() + expiresIn * 1000 };
 }
 
@@ -89,6 +92,7 @@ export async function pollDeviceTokens(
   >,
   signal?: AbortSignal,
 ): Promise<DeviceCredentials> {
+  const tokens = deviceTokensSchemaOf(options.app ?? NOTE_APP);
   const deadline = Date.now() + authorization.expiresIn * 1000;
   let interval = authorization.interval * 1000;
   let pause = interval;
@@ -100,7 +104,7 @@ export async function pollDeviceTokens(
           options,
           "token",
           { deviceCode: authorization.deviceCode },
-          deviceTokensSchema,
+          tokens,
           signal,
         ),
       );
@@ -121,6 +125,8 @@ function deviceRequests(
   options: DeviceClientOptions,
   store: DeviceCredentialStore,
 ) {
+  const app = options.app ?? NOTE_APP;
+  const issued = deviceTokensSchemaOf(app);
   let refreshing: Promise<DeviceCredentials> | null = null;
   /** Marks an unlinked device's token as spent, so the next open asks again and learns it was unlinked, rather than trust the token's clock. */
   async function spent(credentials: DeviceCredentials) {
@@ -133,7 +139,7 @@ function deviceRequests(
           options,
           "refresh",
           { refreshToken: stale.refreshToken },
-          deviceTokensSchema,
+          issued,
         ),
       );
     } catch (error) {
@@ -160,6 +166,9 @@ function deviceRequests(
     if (refreshing) return refreshing;
     const current = await store.read();
     if (!current) throw new NoteError("INVALID_GRANT", 400);
+    // A bearer token sent to another app's server is a token that server can use.
+    if (!current.accessToken.startsWith(app.tokens.access))
+      throw new Error(`These credentials aren't ${app.name}'s.`);
     return current.accessToken !== rejected &&
       current.accessExpiresAt - REFRESH_MARGIN_MS > Date.now()
       ? current

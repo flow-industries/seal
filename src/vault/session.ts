@@ -1,4 +1,5 @@
 import Dexie, { type ObservabilitySet } from "dexie";
+import { NOTE_APP, type VaultApp } from "../app/profile.ts";
 import type { AccessMetadata } from "../crypto/access.ts";
 import {
   type EntryAuthority,
@@ -169,8 +170,8 @@ export interface SavedNote extends RevisionBase {
  * decides again on what is there now.
  */
 export class ChangedElsewhereError extends Error {
-  constructor() {
-    super("This note changed elsewhere, so NOTE didn’t move it. Try again.");
+  constructor({ name }: VaultApp = NOTE_APP) {
+    super(`This note changed elsewhere, so ${name} didn’t move it. Try again.`);
   }
 }
 /**
@@ -346,6 +347,7 @@ const ATTACHMENT_CACHE_ITEMS = 64;
 const ATTACHMENT_CACHE_BYTES = 32_000_000;
 const STORED_CACHE_BYTES = 32_000_000;
 export class VaultSession {
+  readonly app: VaultApp;
   readonly database: VaultDatabase;
   private key: Uint8Array | null;
   private generation = 0;
@@ -414,6 +416,7 @@ export class VaultSession {
       createSearchIndex: options.createSearchIndex,
       storage: options.storage,
     };
+    this.app = options.storage?.app ?? NOTE_APP;
     this.key = options.key.slice();
     const signer = options.authorship?.signer;
     this.signer = signer
@@ -755,6 +758,7 @@ export class VaultSession {
           this.entryContext(),
           this.authority,
           this.runners,
+          this.app,
         );
     }
     return null;
@@ -1111,13 +1115,17 @@ export class VaultSession {
   async listNotes(): Promise<ListedNote[]> {
     return (await this.readMetadata()).notes;
   }
-  async listAssets(): Promise<AssetSummary[]> {
+  /** The attachments outside the trash, or with `trashed` those in it, at the path each was trashed from. */
+  async listAssets(trashed = false): Promise<AssetSummary[]> {
     const generation = this.generation;
     const baseline = await this.storedItems();
-    const active = (await this.metadata(baseline)).filter(
-      (item) => !item.trashed,
+    const items = await this.metadata(baseline);
+    const active = items.filter((item) =>
+      trashed
+        ? item.kind === "asset" && item.trashed && !item.permanent
+        : !item.trashed,
     );
-    const index = paths(active);
+    const index = trashed ? this.trashedPaths(active, items) : paths(active);
     const rows = new Map(baseline.map((row) => [row.id, row]));
     const assets: AssetSummary[] = [];
     for (const item of active) {
@@ -1136,6 +1144,16 @@ export class VaultSession {
     if (!this.key || generation !== this.generation)
       throw new Error("Vault locked");
     return assets;
+  }
+  /** Where trashed items were; two of them may share a path, so none is checked against another. */
+  private trashedPaths(trashed: VaultItem[], items: VaultItem[]) {
+    const folders = paths(items.filter((item) => item.kind === "folder"));
+    return new Map(
+      trashed.map(({ id, name, parent }) => {
+        const folder = parent && folders.get(parent);
+        return [id, folder ? `${folder}/${name}` : name];
+      }),
+    );
   }
   /** An attachment's length; a chunked one's from each chunk's ciphertext, which is its plaintext and tag. */
   private async plaintextLength(row: StoredRevision): Promise<number> {
@@ -1597,6 +1615,21 @@ export class VaultSession {
       move,
     );
   }
+  /** Moves an attachment as `rename` does, and refuses anything else. */
+  moveAsset(
+    id: string,
+    path: string,
+    base: RevisionBase,
+  ): Promise<RevisionBase> {
+    return this.writeAsset(id, path, undefined, { ...base, current: true });
+  }
+  /** Refuses a write planned on any row of `id` but the stored one, and on a note or folder. */
+  async assertAsset(id: string, base: RevisionBase): Promise<void> {
+    const stored = await this.database.items.get(id);
+    await this.assertCurrent(stored, base);
+    if (stored && (await this.read(stored, false)).kind !== "asset")
+      throw new Error("Item is not an attachment");
+  }
   /** Refuses a write planned on any row but the stored one, because another holder's edit may have landed since. */
   private async assertCurrent(
     stored: StoredRevision | undefined,
@@ -1788,7 +1821,7 @@ export class VaultSession {
             path !== paths(visible).get(id) &&
             path !== (await this.pathOf(shown, visible));
           if (sameBytes(bytes, before) || sameBytes(bytes, after)) {
-            if (moving) throw new ChangedElsewhereError();
+            if (moving) throw new ChangedElsewhereError(this.app);
             return sameBytes(bytes, after) || !base
               ? this.baseOf(stored)
               : base;
@@ -2322,8 +2355,10 @@ export class VaultSession {
       ),
     );
   }
-  async permanentRemove(id: string): Promise<void> {
+  /** `base`, when given, must name the stored row, as for `remove`. */
+  async permanentRemove(id: string, base?: RevisionBase): Promise<void> {
     const stored = await this.database.items.get(id);
+    if (base) await this.assertCurrent(stored, base);
     if (stored) await this.bury(stored);
   }
   /** Replaces `stored` with a deletion that counts past it, written on top of `over` when that is what the host holds. */

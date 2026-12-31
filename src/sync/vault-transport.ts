@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { NOTE_APP, type VaultApp } from "../app/profile.ts";
 import { VaultOutdatedError } from "../app/runtime.ts";
 import {
   type AccessMetadata,
@@ -28,12 +29,7 @@ import {
   type SealedChunk,
 } from "../crypto/container.ts";
 import { accessHeaderCommitment, accessSlotsSchema } from "../crypto/slots.ts";
-import {
-  NoteError,
-  type ProviderLimit,
-  VAULT_COLLECTION,
-  vaultUri,
-} from "../note/types.ts";
+import { NoteError, type ProviderLimit, vaultUri } from "../note/types.ts";
 import { SyncFailure } from "./records.ts";
 import {
   applyJournal,
@@ -66,35 +62,51 @@ export const vaultBlobSchema = z
     size: z.literal(CHUNK_BYTES),
   })
   .strict();
-export const vaultRecordSchema = z
-  .object({
-    $type: z.literal(VAULT_COLLECTION),
-    version: z.literal(3),
-    accessSalt: z.string().length(43),
-    access: accessSlotsSchema,
-    root: z
-      .object({
-        version: z.literal(2),
-        nonce: z.string().length(16),
-        ciphertext: z.string().length(Math.ceil(((ROOT_BYTES - 12) * 4) / 3)),
-      })
-      .strict(),
-    blobs: z.array(vaultBlobSchema).min(1).max(MAX_CHUNKS),
-  })
-  .strict()
-  .refine((record) => (record.blobs.length & (record.blobs.length - 1)) === 0);
-export type VaultRecord = z.infer<typeof vaultRecordSchema>;
 const recordCid = z.object({ uri: opaque, cid: opaque });
-export const storedVaultSchema = recordCid.extend({ value: vaultRecordSchema });
-/** A record from before slots were sealed with X-Wing. Nothing reads it any more; its CID still names what a new vault replaces. */
-export const outdatedVaultSchema = recordCid.extend({
-  value: z.object({
-    $type: z.literal(VAULT_COLLECTION),
-    version: z.literal(2),
-  }),
-});
+/** What one app's vault looks like on the person's server; a record of any other type is refused. */
+export function vaultSchemas<Collection extends string>({
+  collection,
+}: {
+  readonly collection: Collection;
+}) {
+  const record = z
+    .object({
+      $type: z.literal(collection),
+      version: z.literal(3),
+      accessSalt: z.string().length(43),
+      access: accessSlotsSchema,
+      root: z
+        .object({
+          version: z.literal(2),
+          nonce: z.string().length(16),
+          ciphertext: z.string().length(Math.ceil(((ROOT_BYTES - 12) * 4) / 3)),
+        })
+        .strict(),
+      blobs: z.array(vaultBlobSchema).min(1).max(MAX_CHUNKS),
+    })
+    .strict()
+    .refine(({ blobs }) => (blobs.length & (blobs.length - 1)) === 0);
+  return {
+    record,
+    stored: recordCid.extend({ value: record }),
+    /** A record from before slots were sealed with X-Wing. Nothing reads it any more; its CID still names what a new vault replaces. */
+    outdated: recordCid.extend({
+      value: z.object({
+        $type: z.literal(collection),
+        version: z.literal(2),
+      }),
+    }),
+  };
+}
+export const {
+  record: vaultRecordSchema,
+  stored: storedVaultSchema,
+  outdated: outdatedVaultSchema,
+} = vaultSchemas(NOTE_APP);
+type VaultSchemas = ReturnType<typeof vaultSchemas<string>>;
+export type VaultRecord = z.infer<VaultSchemas["record"]>;
 /** The vault record as the person's server holds it. */
-export type StoredVault = z.infer<typeof storedVaultSchema>;
+export type StoredVault = z.infer<VaultSchemas["stored"]>;
 export const vaultUploadSchema = z.object({ blob: vaultBlobSchema });
 export const vaultWriteSchema = recordCid;
 export interface VaultReader {
@@ -217,6 +229,8 @@ function encodeWritableSnapshot(entries: SnapshotEntry[]): Uint8Array {
   throw new SyncFailure("too-large", TOO_LARGE);
 }
 export interface VaultTransportOptions {
+  /** Whose vault this is; NOTE's unless set. */
+  app?: VaultApp;
   key: Uint8Array;
   did: string;
   vault: string;
@@ -281,9 +295,13 @@ export class VaultTransport implements VaultSnapshotTransport {
   private stopped = false;
   private rpc: VaultTransportRpc;
   private options: VaultTransportOptions;
+  private readonly app: VaultApp;
+  private readonly uri: string;
   constructor(rpc: VaultTransportRpc, options: VaultTransportOptions) {
     this.rpc = rpc;
     this.options = { ...options, key: new Uint8Array(), over: null };
+    this.app = options.app ?? NOTE_APP;
+    this.uri = vaultUri(options.did, this.app);
     this.key = options.key.slice();
     this.verified = {
       cid: options.over?.cid ?? null,
@@ -364,7 +382,7 @@ export class VaultTransport implements VaultSnapshotTransport {
       );
     }
     const { manifest, metadata } = await this.verifyRemote(async () => {
-      if (stored.uri !== vaultUri(this.options.did))
+      if (stored.uri !== this.uri || stored.value.$type !== this.app.collection)
         throw new Error("Vault identity mismatch");
       return readVerifiedVaultRoot(this.key, this.options.did, stored.value);
     });
@@ -635,7 +653,7 @@ export class VaultTransport implements VaultSnapshotTransport {
     );
     return this.putRecord(
       {
-        $type: VAULT_COLLECTION,
+        $type: this.app.collection,
         version: 3,
         ...header,
         root: published.root,
@@ -683,11 +701,11 @@ export class VaultTransport implements VaultSnapshotTransport {
     base: JournalBase | null,
     held: HeldSnapshot | null,
   ): Promise<{ cid: string }> {
-    const record = vaultRecordSchema.parse(next);
+    const record = vaultSchemas(this.app).record.parse(next);
     this.active();
     const result = await this.request(() => this.rpc.put(record, expectedCid));
     await this.verifyRemote(() => {
-      if (result.uri !== vaultUri(this.options.did))
+      if (result.uri !== this.uri)
         throw new Error("Vault write identity mismatch");
     });
     this.active();

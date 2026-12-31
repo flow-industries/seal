@@ -1,4 +1,5 @@
 import { Unzip, UnzipInflate, zipSync } from "fflate";
+import { vaultFiles } from "../vault/files.ts";
 import { importLimits, type PortableFile } from "../vault/model.ts";
 import type {
   ContentSource,
@@ -136,6 +137,7 @@ export function localRuntime(session: VaultSession) {
     return (await read()).notes;
   }
   return {
+    files: vaultFiles(session),
     read,
     list,
     subscribeChanges(listener) {
@@ -350,7 +352,7 @@ export function localRuntime(session: VaultSession) {
       check();
       if (converted?.losses.length) {
         const taken = new Set(files.map((file) => file.path));
-        let report = "NOTE-export-losses.txt";
+        let report = `${session.app.name}-export-losses.txt`;
         while (taken.has(report)) report = `_${report}`;
         files.push({
           path: report,

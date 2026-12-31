@@ -1,10 +1,11 @@
 /**
  * The device client: link a plugin or agent to a vault through the browser,
  * then open it as a local session that reads from the account's host and
- * saves through NOTE.
+ * saves through its app's server: NOTE's, or that of the `VaultApp` it names.
  * `@flow-industries/seal/testing` runs a link without a server; the
  * `internal/*` subpaths are the app's, with no stability promise.
  */
+export { NOTE_APP, PLOT_APP, type VaultApp } from "./app/profile.ts";
 export {
   AccessRemovedError,
   type NoteView,

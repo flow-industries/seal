@@ -92,6 +92,7 @@ export function synchronizedRuntime(
   Required<
     Pick<
       NoteRuntime,
+      | "files"
       | "subscribe"
       | "subscribeTrustLoss"
       | "sync"
