@@ -73,6 +73,8 @@ export {
   transientFailure,
 } from "./sync/vault-transport.ts";
 export type {
+  FileMerge,
+  MergeFile,
   MoveOptions,
   RevisionBase,
   TrustLoss,

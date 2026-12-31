@@ -1,8 +1,10 @@
 # @flow-industries/seal
 
-The end-to-end encrypted vault core behind [NOTE](https://note.flow.talk): the encrypted container and journal format, access slots and signed access statements, pins and their provenance, the vault session and its carry rules, the sync transport, and the device client that links a plugin or an agent to a vault.
+The end-to-end encrypted vault core behind [NOTE](https://note.flow.talk) and PLOT: the encrypted container and journal format, access slots and signed access statements, pins and their provenance, the vault session and its carry rules, the sync transport, and the device client that links a plugin or an agent to a vault.
 
 Notes, paths and attachments are encrypted on the device. The vault lives as one encrypted record and its files on the server that hosts the person's AT Protocol account (their PDS). Every client reads it straight from there, with no credentials, since only ciphertext is public; NOTE's server makes the writes for the account. This package holds no UI, editor or renderer: an app supplies those.
+
+This page says NOTE where either app is meant. [Another app's vault](#another-apps-vault) lists what differs between them.
 
 ## Link a device
 
@@ -80,11 +82,31 @@ Until the host has such a version again, it counts as unsent: a re-key by someon
 
 The device client hands out only the session's own operations: read, save, rename, trash, merge or extract, and sync. It never exposes raw entries, keys or a signer. It signs only what the device itself wrote: moving, trashing or merging another admin's code writes it unsigned and reports a `TrustLoss`.
 
-Each seed keeps its own local database, named after its recipient id, so two linked devices on one origin, such as two vaults in one desktop app, never share an outbox. Passkey and recovery sessions keep their `flow-note:<did>:<vault>` names. To unlink a device from its own side, call `unlinkDevice(options)`: its tokens stop at once, and it stays in the vault's access list until the person removes it in NOTE. When a device is unlinked, `await vault.stop()` and then `deleteDeviceStorage(seed)`: `stop()` resolves only once no write is in flight and sync has stopped, so nothing races the deletion; edits not yet synced go with it, and no other seed's or passkey's database is touched. To keep the databases in an IndexedDB of your own, pass `indexedDB: { factory, keyRange }` in the device options and to `deleteDeviceStorage`.
+Each seed keeps its own local database, named after its recipient id, so two linked devices on one origin, such as two vaults in one desktop app, never share an outbox. Passkey and recovery sessions keep their `flow-note:<did>:<vault>` names, and another app's databases start with its own prefix. To unlink a device from its own side, call `unlinkDevice(options)`: its tokens stop at once, and it stays in the vault's access list until the person removes it in NOTE. When a device is unlinked, `await vault.stop()` and then `deleteDeviceStorage(seed)`: `stop()` resolves only once no write is in flight and sync has stopped, so nothing races the deletion; edits not yet synced go with it, and no other seed's or passkey's database is touched. To keep the databases in an IndexedDB of your own, pass `indexedDB: { factory, keyRange }` in the device options and to `deleteDeviceStorage`. Pass it the same `app` too, if you set one.
+
+### Merge an attachment changed in two places
+
+When this device and another writer change one attachment at once, sync keeps both: the host's version stays, and this device's is saved beside it as a conflict copy. An app that understands its files can join them instead, with `mergeFile` in the device options:
+
+```ts
+const vault = await openDeviceVault(seed, {
+  ...options,
+  mergeFile: ({ path, mine, theirs }) =>
+    path.endsWith(".json") ? mergeJson(mine, theirs) : null,
+});
+```
+
+It returns the bytes to save in place of both, or null to keep them as two files; a throw counts as null. The merged bytes sync as this device's next edit, written on top of the host's version.
+
+- It gets no common ancestor, because the vault doesn't keep one.
+- It runs inside a sync and may run again when another write lands meanwhile, so it should be quick and change nothing itself.
+- It is asked only when both versions have the same path and neither is in the trash or deleted.
+- It is never asked about a revision written after this device saw the host go back.
+- A revision you read before the merge is no longer the stored one, so a compare-and-swap save on it throws `NoteChangedError`: read the file again.
 
 ### Test without a server
 
-`@flow-industries/seal/testing` runs a whole link in memory: `fakeNote()` is NOTE's server and the PDS behind one `fetch`, `adminBrowser(note)` is a passkey's browser with a new vault, `approveLink(admin, prompt)` approves a device as the link page does, `openAdminVault(admin)` opens the passkey's own notepad to write and read notes, `dropDevices(admin)` re-signs access without any device, and `memoryStore()` stands in for the keychain. Pass `TEST_HOST` as the host and `note.fetch` as `fetch`; `note.violations` lists any rule a device broke, `note.revokeAll()` revokes every device's tokens, and `note.setConnected(false)` withdraws NOTE's permission to save. The kit's own types (`FakeNote`, `AdminBrowser`, `AdminNotepad`, `AdminNote`, `MemoryStore`) are its whole surface and follow semver. It uses synthetic keys and is never part of the device entry.
+`@flow-industries/seal/testing` runs a whole link in memory: `fakeNote()` is NOTE's server and the PDS behind one `fetch` (`fakeNote(PLOT_APP)` is another app's), `adminBrowser(note)` is a passkey's browser with a new vault, `approveLink(admin, prompt)` approves a device as the link page does, `openAdminVault(admin)` opens the passkey's own notepad to write and read notes, or opaque files through its `files`, `dropDevices(admin)` re-signs access without any device, and `memoryStore()` stands in for the keychain. Pass `TEST_HOST` as the host and `note.fetch` as `fetch`; `note.violations` lists any rule a device broke, `note.revokeAll()` revokes every device's tokens, and `note.setConnected(false)` withdraws NOTE's permission to save. The kit's own types (`FakeNote`, `AdminBrowser`, `AdminNotepad`, `AdminNote`, `MemoryStore`) are its whole surface and follow semver. It uses synthetic keys and is never part of the device entry.
 
 ### Runtime requirements
 
@@ -92,9 +114,49 @@ Each seed keeps its own local database, named after its recipient id, so two lin
 - **`fake-indexeddb` is memory only.** Edits not yet synced die with the process. Before exiting, `await vault.sync()` after your last save, check that the last status you heard is `SYNCED`, then `await vault.stop()`. `stop()` never uploads by itself, since it is also how an unlinked device shuts down and must work offline. Electron and browsers keep a real IndexedDB on disk.
 - **Bundle size.** The device entry bundles to about 1.6 MB for Node, with no editor, renderer or UI code (`bun run size`).
 
+## Another app's vault
+
+A `VaultApp` says whose vault it is: the app's name in messages, its server, the collection of its record, the prefix of its local databases, the prefixes of its device tokens and the format of its recovery files. `NOTE_APP` and `PLOT_APP` are the two there are. Everything that differs takes one as `app` and means `NOTE_APP` without it. It is always passed and never set, so one process can hold vaults of both.
+
+```ts
+import { linkDevice, openDeviceVault, PLOT_APP } from "@flow-industries/seal";
+
+const options = { app: PLOT_APP, credentials, checkpoints };
+await linkDevice(seed, { ...options, label: "Agent", onPrompt });
+const vault = await openDeviceVault(seed, options);
+```
+
+Pass the same `app` to `unlinkDevice` and `deleteDeviceStorage`. A client given another app's record, device tokens or recovery file refuses it.
+
+### Why the apps share the `flow-note/…` strings
+
+Those strings name the format, not an app, so both apps seal and sign under the same ones. That is sound because the inputs beside them never match:
+
+- **Passkeys.** The browser gives each domain its own passkeys, and a passkey's PRF answer belongs to that domain, so one person's passkeys derive unrelated keys in the two apps.
+- **Vaults.** Every vault has a random id and a random key, and each sealed item, container and signed statement names the account and the vault it belongs to. Nothing from one vault opens or verifies in another, whichever app it is.
+- **Recovery files.** Each one holds a random seed for one vault and carries its app's format; the other app refuses it.
+- **Device seeds.** This one is up to you: make a fresh seed with `createDeviceSeed()` for each app. One seed linked to both would show the same public keys in both vaults and tie the two together.
+
+### Opaque files
+
+PLOT keeps no notes. It stores each chart as one file, and `VaultFiles` is what a passkey's session offers for that, as `runtime.files`:
+
+| Call | Does |
+| --- | --- |
+| `list()`, `listTrash()` | the files, or those in the trash, without their bytes: `id`, `path`, `mime`, `size`, `revision`, `digest` |
+| `read(id)` | one file's bytes |
+| `save({ id, path, bytes, mime?, revision?, digest? })` | creates a file, or replaces one; resolves with its new revision |
+| `rename(id, path, base)` | moves a file and keeps its bytes |
+| `remove(id, base)`, `restore(id, base)` | into the trash, and out of it under a new id |
+| `erase(id, base)` | deletes a file for good |
+
+They are the items a linked device reaches with `listAttachments`, `readAttachment` and `saveAttachment`, so both see the same files. No call reads the bytes as text, rewrites a link or runs Markdown or MDX code, and each refuses a note or a folder. A path can't end in `.md` or `.mdx`, which only notes have.
+
+Every write is compare-and-swap. An existing file needs the `revision` and `digest` the edit was made on, and the write throws `NoteChangedError` when that is no longer the stored revision. `mergeFile` works here as on a device; pass it in the `services` of the unlock port.
+
 ## Modules
 
-Only two entry points are supported, and only they follow semver: the root, `@flow-industries/seal`, which is the device client, and `@flow-industries/seal/testing`. Everything under `@flow-industries/seal/internal/*` is there for NOTE alone. It mirrors the source tree and may change in any release, a patch included, so don't build on it:
+Only two entry points are supported, and only they follow semver: the root, `@flow-industries/seal`, which is the device client, and `@flow-industries/seal/testing`. Everything under `@flow-industries/seal/internal/*` is there for NOTE and PLOT alone. It mirrors the source tree and may change in any release, a patch included, so don't build on it:
 
 | Subpath | Holds |
 | --- | --- |
@@ -104,8 +166,8 @@ Only two entry points are supported, and only they follow semver: the root, `@fl
 | `crypto/authorship`, `crypto/link` | entry signatures and run policy, device linking |
 | `note/*` | NOTE's server as a browser and a device use it, and public reads from the PDS |
 | `sync/*` | snapshots and journals, the vault transport, the sync engine, re-keying |
-| `vault/*` | the local database, the vault session and its carry rules, links and paths |
-| `app/*` | unlock (passkey, recovery and seed), runtimes, recipient names |
+| `vault/*` | the local database, the vault session and its carry rules, opaque files, links and paths |
+| `app/*` | app profiles, unlock (passkey, recovery and seed), runtimes, recipient names |
 | `links/*`, `writing/*`, `markdown/*` | link rewriting on rename, metadata and tags, merge and extract, the note dialect |
 
 For example, `import { createSession } from "@flow-industries/seal/internal/vault/session"`. A session's host lends it a preview planner and a search index through `SessionServices`; without them `assetsForNote` and `search` refuse.
@@ -126,10 +188,11 @@ For example, `import { createSession } from "@flow-industries/seal/internal/vaul
 
 Production vaults depend on these bytes, so they never change in place:
 
-- the vault record (`industries.flow.note.vault`) and item records;
+- the vault record (`industries.flow.note.vault`, or `industries.flow.plot.vault` for PLOT) and item records;
 - the container and journal framing and their chunk size;
 - every `flow-note/…` domain-separation string, salt derivation and signing message;
-- recipient-id derivation and the number of access slots.
+- recipient-id derivation and the number of access slots;
+- both apps' profiles, `NOTE_APP` and `PLOT_APP`: changing a collection, prefix or recovery format strands what was stored under it.
 
 A new format gets a new version, and its reader ships before any writer. `tests/golden-vault.test.ts` opens a vault kept byte for byte since the current format began, and the container tests carry further golden vectors. A change that breaks any of them is a format change, never a test to update.
 

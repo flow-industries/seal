@@ -57,6 +57,7 @@ import {
 import { NoteChangedError, swapped } from "../vault/files.ts";
 import type {
   AssetSummary,
+  MergeFile,
   MoveOptions,
   RevisionBase,
   TrustLoss,
@@ -113,6 +114,8 @@ export interface DeviceOptions extends PdsOptions {
    * app that brings its own; Dexie's default otherwise.
    */
   indexedDB?: VaultStorage["indexedDB"];
+  /** Merges an attachment this device and another writer changed at once; without it, sync keeps both as separate files. */
+  mergeFile?: MergeFile;
 }
 /** What the device shows while the user approves it in a browser. */
 export interface LinkPrompt {
@@ -623,6 +626,7 @@ export async function openDeviceVault(
   let opened: FencedVault | undefined;
   const port: SeedUnlockPort = {
     app: client.app,
+    services: { mergeFile: options.mergeFile },
     current: () => ({
       did: credentials.did,
       recipientId: own.id,

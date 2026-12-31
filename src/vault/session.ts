@@ -94,13 +94,38 @@ export interface NoteSearchIndex {
   search(query: string): Promise<{ id: string; line?: number }[]>;
   lock(): void;
 }
+/** A file this device and another writer changed at once, as `MergeFile` receives it. */
+export interface FileMerge {
+  id: string;
+  path: string;
+  /** This device's edit, which the host never had. */
+  mine: Uint8Array;
+  /** The host's revision, made without that edit. */
+  theirs: Uint8Array;
+}
+/**
+ * One attachment's two concurrent edits as one: the bytes to save in place of
+ * both, or null to keep them as two files. A throw counts as null. It runs
+ * inside a sync, which runs it again when another write lands meanwhile, so it
+ * should be quick and change nothing itself. Once merged bytes are saved,
+ * `theirs` is the revision this device's edit is based on.
+ *
+ * It is asked only about an edit still waiting to sync, when both sides kept
+ * the file at the same path and out of the trash, and never about a revision
+ * written after this device saw the host go back.
+ */
+export type MergeFile = (
+  file: FileMerge,
+) => Uint8Array | null | Promise<Uint8Array | null>;
 /**
  * What a session borrows from the app hosting it. A device or agent needs
- * neither: without a planner `assetsForNote` refuses, and without an index
+ * none of it: without a planner `assetsForNote` refuses, and without an index
  * `search` does.
  */
 export interface SessionServices {
   planPreviewAssets?: PlanPreviewAssets;
+  /** Without it, an attachment changed in two places keeps both as separate files. */
+  mergeFile?: MergeFile;
   /** A fresh, empty index; the session fills it on its first search. */
   createSearchIndex?: () => NoteSearchIndex;
 }
@@ -414,6 +439,7 @@ export class VaultSession {
       epoch: options.epoch,
       planPreviewAssets: options.planPreviewAssets,
       createSearchIndex: options.createSearchIndex,
+      mergeFile: options.mergeFile,
       storage: options.storage,
     };
     this.app = options.storage?.app ?? NOTE_APP;
@@ -1224,9 +1250,12 @@ export class VaultSession {
     const generation = this.generation;
     if (!this.key) throw new Error("Vault locked");
     const revision = newId();
-    const counter = previous
-      ? ((await this.read(previous)).revisionCounter ?? 1)
-      : 0;
+    const counters = await Promise.all(
+      [previous, baseRevision].map(async (row) =>
+        row ? ((await this.read(row, false)).revisionCounter ?? 1) : 0,
+      ),
+    );
+    const counter = Math.max(...counters);
     const prepared = await this.prepare(
       { ...item, revisionCounter: counter + 1 },
       revision,
@@ -2542,6 +2571,53 @@ export class VaultSession {
       ? "undecided"
       : "current";
   }
+  /** Saves `pending` and the host's `remote` revision as one, when the app merged them; false leaves both to `applyRemote`. */
+  private async mergeEdits(
+    pending: StoredRevision,
+    local: VaultItem,
+    remote: StoredRevision,
+    remoteItem: VaultItem,
+  ): Promise<boolean> {
+    const { mergeFile } = this.options;
+    if (
+      !mergeFile ||
+      [local, remoteItem].some(
+        (item) => item.kind !== "asset" || item.trashed,
+      ) ||
+      local.name !== remoteItem.name ||
+      local.parent !== remoteItem.parent
+    )
+      return false;
+    let bytes: Uint8Array | null;
+    try {
+      const items = await this.metadata(await this.storedItems());
+      const path = paths(items.filter((item) => !item.trashed)).get(remote.id);
+      if (path === undefined) return false;
+      bytes = await mergeFile({
+        id: remote.id,
+        path,
+        mine: local.bytes.slice(),
+        theirs: remoteItem.bytes.slice(),
+      });
+    } catch {
+      return false;
+    }
+    if (!bytes) return false;
+    const merged = {
+      ...remoteItem,
+      bytes: bytes.slice(),
+      updatedAt: new Date().toISOString(),
+    };
+    const lost = noLoss();
+    await this.persist(
+      merged,
+      await this.carries(lost, merged, pending, remote),
+      pending,
+      remote,
+    );
+    this.reportTrustLoss(lost);
+    return true;
+  }
   /**
    * `wentBack`: the host lost a version this device knows it held, so this
    * revision may have been written without this device's own, which is kept
@@ -2582,6 +2658,16 @@ export class VaultSession {
           (await this.heldCounter(observed, pending))
       )
         throw new Error("Authenticated stale revision rejected");
+      if (
+        pending &&
+        !wentBack &&
+        !keepBoth &&
+        (await this.mergeEdits(observed, current, stored, remoteItem))
+      ) {
+        await this.database.published.put({ digest });
+        await this.database.ahead.delete(record.id);
+        return;
+      }
       const unseen =
         (remoteItem.revisionCounter ?? 0) <= (current.revisionCounter ?? 1);
       if (unseen && !remoteItem.permanent) {
