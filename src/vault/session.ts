@@ -38,6 +38,7 @@ import {
   exportFiles,
   type ItemKind,
   importFiles,
+  importLimits,
   mediaMime,
   newId,
   obsidianExport,
@@ -99,31 +100,45 @@ export interface FileMerge {
   id: string;
   path: string;
   /**
-   * The host's last revision that this device's edit includes, or null when
-   * there was none or this device didn't keep it, as for an edit made before
-   * the app had a `mergeFile`.
+   * The host's last revision that this device's edit includes. Null when there
+   * was none, when this device didn't keep it, as for an edit made before the
+   * app had a `mergeFile`, and when it can't tell, because the answer to a save
+   * was lost and `theirs` may be built on it. Without it an addition and a
+   * deletion look alike, so an app that needs to know returns null.
    */
   base: Uint8Array | null;
-  /** This device's edit, which the host never had. */
+  /** This device's edit, which the host doesn't have. */
   mine: Uint8Array;
-  /** The host's revision, made without that edit. */
+  /** The host's revision, which another writer made without that edit. */
   theirs: Uint8Array;
 }
 /**
  * One attachment's two concurrent edits as one: the bytes to save in place of
- * both, or null to keep them as two files. A throw counts as null. It runs
- * inside a sync, which runs it again when another write lands meanwhile, so it
- * should be quick and change nothing itself. Once merged bytes are saved,
+ * both, or null to keep them as two files. A throw counts as null, and so do
+ * anything but a `Uint8Array`, more than 32,000,000 bytes, which no device
+ * could read back, and no answer within `MERGE_LIMIT_MS`. It runs inside a
+ * sync, which waits for it and runs it again when another write lands
+ * meanwhile, so it should be quick and change nothing itself. Nothing can cut
+ * short one that never yields. Once merged bytes are saved,
  * `theirs` is the `base` of the next merge; it is too once both files were
  * kept, though this device's file may never have had what `theirs` added.
  *
  * It is asked only about an edit still waiting to sync, when both sides kept
  * the file at the same path and out of the trash, and never about a revision
- * written after this device saw the host go back.
+ * written after this device saw the host go back. When the host went back and
+ * another writer saved before this device next synced, nothing shows it: what
+ * `theirs` lost with the host then looks deleted.
+ *
+ * The merged file is signed only when this session is a passkey's or a
+ * recovery file's and trusts who wrote both sides, even though nobody typed
+ * those exact bytes. Any other merge is unsigned, a linked device's always,
+ * and drops the signature the file had.
  */
 export type MergeFile = (
   file: FileMerge,
 ) => Uint8Array | null | Promise<Uint8Array | null>;
+/** How long a sync waits for one `mergeFile` before it keeps both files. */
+export const MERGE_LIMIT_MS = 10_000;
 /**
  * What a session borrows from the app hosting it. A device or agent needs
  * none of it: without a planner `assetsForNote` refuses, and without an index
@@ -2579,10 +2594,11 @@ export class VaultSession {
       ? "undecided"
       : "current";
   }
-  /** The file `pending` was made on, or null when nothing kept its chunks. */
+  /** The file `pending` was made on, or null when nothing kept its chunks or a newer one may have reached the host unconfirmed. */
   private async baseBytes(pending: PendingWrite): Promise<Uint8Array | null> {
     const base = pending.baseRevision;
-    if (!base?.encryptedBlobs) return null;
+    if (!base?.encryptedBlobs || pending.offered?.some((o) => !o.refused))
+      return null;
     return (await this.read({ ...pending, ...base })).bytes;
   }
   /** Saves `observed`, still waiting as `pending`, and the host's `remote` revision as one, when the app merged them; false leaves both to `applyRemote`. */
@@ -2604,24 +2620,36 @@ export class VaultSession {
     )
       return false;
     let bytes: Uint8Array | null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const items = await this.metadata(await this.storedItems());
       const path = paths(items.filter((item) => !item.trashed)).get(remote.id);
       if (path === undefined) return false;
-      bytes = await mergeFile({
-        id: remote.id,
-        path,
-        base: await this.baseBytes(pending),
-        mine: local.bytes.slice(),
-        theirs: remoteItem.bytes.slice(),
+      const base = await this.baseBytes(pending);
+      const tooLate = new Promise<null>((resolve) => {
+        timer = setTimeout(resolve, MERGE_LIMIT_MS, null);
       });
+      bytes = await Promise.race([
+        mergeFile({
+          id: remote.id,
+          path,
+          base,
+          mine: local.bytes.slice(),
+          theirs: remoteItem.bytes.slice(),
+        }),
+        tooLate,
+      ]);
     } catch {
       return false;
+    } finally {
+      clearTimeout(timer);
     }
-    if (!bytes) return false;
+    // An app without type checks may return anything.
+    if (!(bytes instanceof Uint8Array) || bytes.length > importLimits.fileBytes)
+      return false;
     const merged = {
       ...remoteItem,
-      bytes: bytes.slice(),
+      bytes: new Uint8Array(bytes),
       updatedAt: new Date().toISOString(),
     };
     const lost = noLoss();
@@ -2665,6 +2693,11 @@ export class VaultSession {
       await this.database.ahead.delete(record.id);
       return;
     }
+    if (
+      pending?.offered?.some((offer) => offer.digest === digest) &&
+      (await this.database.takeOffered(stored, digest))
+    )
+      return;
     let overwritten = false;
     if (observed && observed.revision !== record.revision) {
       const current = await this.read(observed);

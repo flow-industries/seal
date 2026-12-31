@@ -72,6 +72,8 @@ async function linked(
 async function passkey(admin: AdminBrowser) {
   const runtime = await openAdminVault(admin);
   open.push({ stop: () => runtime.lock() });
+  // The sync that opening starts would otherwise land inside a later write, which then rightly loses its race.
+  await runtime.sync();
   return runtime;
 }
 
@@ -139,6 +141,45 @@ test("a linked agent merges its edit with one a person saved meanwhile", async (
     { id, path: chart, digest: merged?.digest },
   ]);
   expect(await runtime.files.read(id)).toEqual(text("person agent"));
+}, 30_000);
+
+test("a merge that never answers keeps both files, and the device still stops", async () => {
+  const admin = await adminBrowser(fakeNote(PLOT_APP));
+  const asked = Promise.withResolvers<void>();
+  const { vault, seed, options } = await linked(admin, PLOT_APP, () => {
+    asked.resolve();
+    return new Promise(() => {});
+  });
+  const id = crypto.randomUUID();
+  const base = await vault.saveAttachment({ id, path: chart, bytes: text("") });
+  await vault.sync();
+  const runtime = await passkey(admin);
+  const [file] = await runtime.files.list();
+  await runtime.files.save({ ...file, id, path: chart, bytes: text("person") });
+  await runtime.sync();
+  await vault.saveAttachment({
+    id,
+    path: chart,
+    bytes: text("agent"),
+    ...base,
+  });
+  const syncing = vault.sync();
+  await asked.promise;
+  await vault.stop();
+  await syncing;
+  // Stopping ended the sync, so the device's edit waits for the next one.
+  const reopened = await openDeviceVault(seed, {
+    ...options,
+    mergeFile: undefined,
+  });
+  open.push(reopened);
+  await reopened.sync();
+  const kept = await Promise.all(
+    (await reopened.listAttachments()).map(async (attachment) =>
+      new TextDecoder().decode(await reopened.readAttachment(attachment.id)),
+    ),
+  );
+  expect(kept.sort()).toEqual(["agent", "person"]);
 }, 30_000);
 
 /** One account's host answering for both apps with the record of `note`. */

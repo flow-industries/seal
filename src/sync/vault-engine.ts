@@ -3,6 +3,7 @@ import { revisionDigest } from "../vault/storage.ts";
 import { SyncFailure } from "./records.ts";
 import {
   captureSnapshot,
+  decodeBlob,
   type SnapshotEntry,
   snapshotRemote,
   type VaultSnapshotTransport,
@@ -24,6 +25,11 @@ export interface SyncResult {
   /** This sync put those items back. */
   restored: boolean;
 }
+/** Failures that leave open whether the host took the save. */
+const UNANSWERED: ReadonlySet<SyncFailure["reason"]> = new Set([
+  "connection",
+  "offline",
+]);
 export class VaultSyncEngine {
   private stopped = false;
   private running: Promise<SyncResult> | null = null;
@@ -185,23 +191,37 @@ export class VaultSyncEngine {
         const entries = captured.entries.filter(
           (entry) => !untouched.has(entry.id),
         );
-        uploaded = true;
-        await this.transport.writeSnapshot(
-          [...entries, ...carried],
-          snapshot?.cid ?? null,
+        const sent = new Set(pending.map(({ id }) => id));
+        const offered = await Promise.all(
+          entries
+            .filter(({ id }) => sent.has(id))
+            .map(async (entry) => ({
+              id: entry.id,
+              revision: entry.revision,
+              digest: await revisionDigest(entry),
+            })),
         );
+        const added = await database.offer(offered);
+        if (this.stopped) return halted();
+        uploaded = true;
+        try {
+          await this.transport.writeSnapshot(
+            [...entries, ...carried],
+            snapshot?.cid ?? null,
+          );
+        } catch (error) {
+          if (error instanceof SyncFailure && !UNANSWERED.has(error.reason))
+            await database.refuse(added);
+          throw error;
+        }
         if (behind && snapshot) this.restoredOver.add(snapshot.cid);
         if (this.stopped) return halted();
-        const sent = new Set(pending.map(({ id }) => id));
-        const digests = await Promise.all(
-          entries.filter(({ id }) => sent.has(id)).map(revisionDigest),
-        );
         await database.transaction(
           "rw",
           [database.items, database.outbox, database.published, database.ahead],
           async () => {
             await database.published.bulkPut(
-              digests.map((digest) => ({ digest })),
+              offered.map(({ digest }) => ({ digest })),
             );
             await database.ahead.bulkDelete(older);
             const published = new Map(
@@ -213,8 +233,12 @@ export class VaultSyncEngine {
                 id,
                 revision,
                 revision,
-                entry,
-                entry?.encryptedBlobs,
+                entry && {
+                  ...entry,
+                  encryptedBlobs: database.merges
+                    ? entry.encryptedBlobs.map(decodeBlob)
+                    : undefined,
+                },
               );
             }
           },

@@ -3,11 +3,7 @@ import { z } from "zod";
 import { NOTE_APP, type VaultApp } from "../app/profile.ts";
 import type { EntryAuthor } from "../crypto/authorship.ts";
 import type { Envelope } from "../crypto/index.ts";
-import {
-  decodeBlob,
-  encodeBlob,
-  type SnapshotEntry,
-} from "../sync/vault-snapshot.ts";
+import { encodeBlob } from "../sync/vault-snapshot.ts";
 export interface StoredRevision {
   id: string;
   envelope: Envelope;
@@ -37,7 +33,26 @@ const itemVersionKey = z.tuple([
 export interface PendingWrite extends StoredRevision {
   queuedAt: number;
   baseRevision?: RevisionProof & { cid: string };
+  /**
+   * The revisions of this item handed to the host since `baseRevision`, oldest
+   * first, whose saves this device never saw confirmed. Only a session that
+   * merges keeps them.
+   */
+  offered?: OfferedRevision[];
 }
+export interface OfferedRevision {
+  id: string;
+  revision: string;
+  digest: string;
+  /**
+   * The host answered that it didn't take it; without an answer it may have.
+   * Kept even so, because a connection that resends a save turns one that
+   * landed into a conflict.
+   */
+  refused?: boolean;
+}
+/** Each sync reads before it writes, so only the newest few could still turn up on the host. */
+const MAX_OFFERED = 32;
 type RevisionProof = Pick<
   StoredRevision,
   "revision" | "envelope" | "chunkHashes" | "encryptedBlobs"
@@ -336,17 +351,17 @@ export class VaultDatabase extends Dexie {
    * across restarts, until the host has it again or the two were reconciled.
    */
   ahead!: Table<{ id: string }, string>;
-  private readonly keepsBaseChunks: boolean;
-  /** `keepsBaseChunks`: a waiting edit keeps the chunks of the revision it was made on, which only a merge reads. */
+  /** A waiting edit also keeps what only a merge needs: the chunks of the revision it was made on, and what was `offered`. */
+  readonly merges: boolean;
   constructor(
     owner: string,
     vault: string,
     epoch = 1,
     storage?: VaultStorage,
-    keepsBaseChunks = false,
+    merges = false,
   ) {
     super(nameIn(storage, owner, vault, epoch), dexieDependencies(storage));
-    this.keepsBaseChunks = keepsBaseChunks;
+    this.merges = merges;
     this.version(1).stores({
       items: "id",
       outbox: "id",
@@ -461,7 +476,7 @@ export class VaultDatabase extends Dexie {
       envelope: { ...value.envelope },
       chunkHashes: value.chunkHashes?.slice(),
     };
-    if (!this.keepsBaseChunks) return base;
+    if (!this.merges) return base;
     return { ...base, encryptedBlobs: value.encryptedBlobs?.slice() };
   }
   async save(
@@ -498,6 +513,8 @@ export class VaultDatabase extends Dexie {
           ...next,
           queuedAt: Date.now(),
           baseRevision: base,
+          // A rebase replaces a revision read since, and no save made before it can land any more.
+          ...(pending?.offered && !rebase && { offered: pending.offered }),
         });
         if (previous && retainHistory) await this.retainHistory(previous);
         return next;
@@ -541,13 +558,72 @@ export class VaultDatabase extends Dexie {
     }
     await this.historyState.put(state);
   }
-  /** The host took `revision`. An edit made since then waits on top of it: `published`, whose `chunks` come as the snapshot sent them. */
+  /** Notes, before a save, what it hands to the host, so a save whose answer is lost is known when the host shows it. Resolves with those no earlier save may have landed. */
+  async offer(revisions: OfferedRevision[]): Promise<OfferedRevision[]> {
+    if (!this.merges) return [];
+    return this.transaction("rw", this.outbox, async () => {
+      const added: OfferedRevision[] = [];
+      for (const revision of revisions) {
+        const offered = (await this.outbox.get(revision.id))?.offered ?? [];
+        const again = offered.find(({ digest }) => digest === revision.digest);
+        if (again && !again.refused) continue;
+        added.push(revision);
+        const next = [...offered.filter((entry) => entry !== again), revision];
+        if (next.length > MAX_OFFERED)
+          next.splice(
+            Math.max(
+              0,
+              next.findIndex((entry) => entry.refused),
+            ),
+            1,
+          );
+        await this.outbox.update(revision.id, { offered: next });
+      }
+      return added;
+    });
+  }
+  /** The host answered that it took none of `revisions`. */
+  async refuse(revisions: OfferedRevision[]): Promise<void> {
+    if (!revisions.length) return;
+    const refused = new Set(revisions.map(({ digest }) => digest));
+    await this.transaction("rw", this.outbox, async () => {
+      for (const { id } of revisions) {
+        const offered = (await this.outbox.get(id))?.offered;
+        if (offered)
+          await this.outbox.update(id, {
+            offered: offered.map((entry) =>
+              refused.has(entry.digest) ? { ...entry, refused: true } : entry,
+            ),
+          });
+      }
+    });
+  }
+  /** Puts the waiting edit on top of `held`, which the host shows and this device offered it: the answer to that save was lost. False when it wasn't offered. */
+  async takeOffered(held: StoredRevision, digest: string): Promise<boolean> {
+    return this.transaction(
+      "rw",
+      [this.items, this.outbox, this.published, this.ahead],
+      async () => {
+        const pending = await this.outbox.get(held.id);
+        if (!pending?.offered?.some((offer) => offer.digest === digest))
+          return false;
+        await this.acknowledge(
+          held.id,
+          held.revision,
+          held.baseCid ?? held.revision,
+          held,
+        );
+        await this.published.put({ digest });
+        await this.ahead.delete(held.id);
+        return true;
+      },
+    );
+  }
   async acknowledge(
     id: string,
     revision: string,
     cid: string,
-    published?: Omit<RevisionProof, "encryptedBlobs">,
-    chunks?: SnapshotEntry["encryptedBlobs"],
+    published?: RevisionProof,
   ): Promise<void> {
     await this.transaction("rw", this.items, this.outbox, async () => {
       const pending = await this.outbox.get(id);
@@ -560,12 +636,13 @@ export class VaultDatabase extends Dexie {
           throw new Error(
             "Published revision proof required for pending edits",
           );
+        const taken =
+          pending.offered?.findIndex((offer) => offer.revision === revision) ??
+          -1;
         await this.outbox.update(id, {
           baseCid: cid,
-          baseRevision: this.encryptedBase(
-            { ...published, encryptedBlobs: chunks?.map(decodeBlob) },
-            cid,
-          ),
+          baseRevision: this.encryptedBase(published, cid),
+          ...(pending.offered && { offered: pending.offered.slice(taken + 1) }),
         });
       }
       await this.items.update(id, { baseCid: cid });

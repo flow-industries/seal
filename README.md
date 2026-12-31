@@ -96,13 +96,14 @@ const vault = await openDeviceVault(seed, {
 });
 ```
 
-It returns the bytes to save in place of both, or null to keep them as two files; a throw counts as null. The merged bytes sync as this device's next edit, written on top of the host's version.
+It returns the bytes to save in place of both, or null to keep them as two files. These count as null too: a throw, anything but a `Uint8Array`, more than 32,000,000 bytes (no device could read the file back), and no answer within 10 seconds. The merged bytes are saved on top of the host's version with the next sync.
 
-- `base` is the host's last revision that this device's edit includes, so a three-way merge can tell an addition from a deletion. It is null when both sides created the file, and for an edit saved before the app had a `mergeFile`. While an edit waits to sync, the device keeps that revision's bytes beside it, encrypted, so a waiting edit takes up to twice its space.
+- `base` is the host's last revision that this device's edit includes, so a three-way merge can tell an addition from a deletion. It is null when both sides created the file, for an edit saved before the app had a `mergeFile`, and when the answer to a save was lost and `theirs` may be built on it. Without it an addition and a deletion look alike, so return null if that matters. While an edit waits to sync, the device keeps that revision's bytes beside it, encrypted, so a waiting edit takes up to twice its space.
 - After it returns null, both files stay and `theirs` becomes the next `base`, although this device's file may never have had what `theirs` added.
-- It runs inside a sync and may run again when another write lands meanwhile, so it should be quick and change nothing itself.
+- It runs inside a sync, which waits for it, and may run again when another write lands meanwhile, so it should be quick and change nothing itself. `stop()` waits for it too. The 10 seconds can't cut short code that never yields.
 - It is asked only when both versions have the same path and neither is in the trash or deleted.
-- It is never asked about a revision written after this device saw the host go back.
+- It is never asked about a revision written after this device saw the host go back. **This has a limit.** If the host goes back and another device saves before this one next syncs, this device can't tell: what the host lost looks as if the other device deleted it, and a three-way merge deletes it here too, with no copy. An app that can't accept that should keep earlier versions of its own, or return null when `theirs` lacks more than it expects.
+- **A merged file usually has no signature.** A linked device's merge never has one, and it drops the one the file had, so the file shows an unknown writer. A passkey's session signs a merge only when passkeys it trusts signed both sides. That signature then covers bytes your hook produced and nobody typed, so don't merge files that hold code unless you mean that.
 - A revision you read before the merge is no longer the stored one, so a compare-and-swap save on it throws `NoteChangedError`: read the file again.
 
 ### Test without a server
@@ -134,9 +135,11 @@ Pass the same `app` to `unlinkDevice` and `deleteDeviceStorage`. A client given 
 Those strings name the format, not an app, so both apps seal and sign under the same ones. That is sound because the inputs beside them never match:
 
 - **Passkeys.** The browser gives each domain its own passkeys, and a passkey's PRF answer belongs to that domain, so one person's passkeys derive unrelated keys in the two apps.
-- **Vaults.** Every vault has a random id and a random key, and each sealed item, container and signed statement names the account and the vault it belongs to. Nothing from one vault opens or verifies in another, whichever app it is.
+- **Vaults.** Every vault has a random id and a random key, and each sealed item and signed statement names the account and the vault it belongs to. A container names only the account outside its encryption, and there the random key keeps vaults apart. Nothing from one vault opens or verifies in another, whichever app it is.
 - **Recovery files.** Each one holds a random seed for one vault and carries its app's format; the other app refuses it.
 - **Device seeds.** This one is up to you: make a fresh seed with `createDeviceSeed()` for each app. One seed linked to both would show the same public keys in both vaults and tie the two together.
+
+**Link requests are the exception.** A device's request to be linked names neither the app nor the account, because the device doesn't know the account yet. So a hostile server of one app could pass a request on to the other app's server and show the person the other app's code. If they then approved it on the other app's own page, that server would hold a device token there. It could damage that vault's contents, but it could read nothing, because the key is sealed to the device and not to the server. Anyone can try the same with a device of their own, so separate strings wouldn't prevent it; what protects the person is approving only a link they started, on the page of the app they started it in.
 
 ### Opaque files
 

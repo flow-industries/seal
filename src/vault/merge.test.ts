@@ -3,6 +3,8 @@ import Dexie from "dexie";
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { PLOT_APP } from "../app/profile.ts";
 import { createVaultKey } from "../crypto/index.ts";
+import { NoteError } from "../note/types.ts";
+import { encodeBlob, snapshotRemote } from "../sync/vault-snapshot.ts";
 import * as kit from "../testing/kit.ts";
 import { type AdminBrowser, adminBrowser, fakeNote } from "../testing/kit.ts";
 import type { VaultFiles } from "./files.ts";
@@ -264,6 +266,220 @@ test("an edit saved while the one before it uploads is based on what was uploade
   other.lock();
 }, 30_000);
 
+type Put = AdminBrowser["note"]["browserRpc"]["put"];
+/** `admin` with its saves going through `put`, which may lose the answer. */
+const through = (
+  admin: AdminBrowser,
+  put: (...save: Parameters<Put>) => ReturnType<Put>,
+): AdminBrowser => ({
+  ...admin,
+  note: { ...admin.note, browserRpc: { ...admin.note.browserRpc, put } },
+});
+const lost = () => new NoteError("CONNECTION_LOST", 503);
+/** A browser whose saves `answer` decides on, and which can be closed and opened again over the same local databases. */
+async function restartable(
+  answer: (land: () => ReturnType<Put>) => ReturnType<Put>,
+) {
+  const admin = await adminBrowser(fakeNote(PLOT_APP));
+  const asked: FileMerge[] = [];
+  const factory = new IDBFactory();
+  const open = async () => {
+    Dexie.dependencies.indexedDB = factory;
+    const own = through(admin, (...save) =>
+      answer(() => admin.note.browserRpc.put(...save)),
+    );
+    return kit.openAdminVault({
+      ...own,
+      port: {
+        ...own.port,
+        services: {
+          mergeFile: (file) => {
+            asked.push(file);
+            return threeWay(file);
+          },
+        },
+      },
+    });
+  };
+  return { admin, asked, open };
+}
+
+for (const when of [
+  "after the failed sync",
+  "after the failed sync, before a restart",
+  "during the upload, before the app closed",
+])
+  test(`a save whose answer was lost never undoes an edit made ${when}`, async () => {
+    let landed: (() => Promise<void>) | undefined;
+    const { admin, asked, open } = await restartable(async (land) => {
+      const written = await land();
+      const next = landed;
+      landed = undefined;
+      if (!next) return written;
+      await next();
+      throw lost();
+    });
+    let own = await open();
+    await write(own.files, "a,b");
+    await own.sync();
+    await write(own.files, "a,b,c");
+    const closes = when.includes("closed");
+    landed = async () => {
+      if (!closes) return;
+      await write(own.files, "a,b");
+      own.lock();
+    };
+    await own.sync();
+    expect(landed).toBeUndefined();
+    if (!closes) await write(own.files, "a,b");
+    if (when.includes("restart")) own.lock();
+    if (when.includes("before")) own = await open();
+    await own.sync();
+    expect(asked).toEqual([]);
+    expect(await contents(own.files)).toEqual([[path, "a,b"]]);
+    const other = await browser(admin);
+    expect(await contents(other.files)).toEqual([[path, "a,b"]]);
+    // With the lost save accounted for, the next merge has a base again.
+    await write(own.files, "a,b,own");
+    await write(other.files, "a,b,other");
+    await other.sync();
+    await own.sync();
+    expect(asked).toMatchObject([{ base: text("a,b") }]);
+    expect(await contents(own.files)).toEqual([[path, "a,b,other,own"]]);
+    own.lock();
+    other.lock();
+  }, 30_000);
+
+for (const landing of [0, 1, 3])
+  test(`of four saves with no answer, the host may have taken number ${landing + 1}`, async () => {
+    const saves: (() => ReturnType<Put>)[] = [];
+    let lose = false;
+    const { asked, open } = await restartable(async (land) => {
+      if (!lose) return land();
+      saves.push(land);
+      throw lost();
+    });
+    const own = await open();
+    await write(own.files, "a");
+    await own.sync();
+    lose = true;
+    for (const line of ["w", "x", "y", "z"]) {
+      await write(own.files, `a,${line}`);
+      await own.sync();
+    }
+    expect(saves).toHaveLength(4);
+    await saves[landing]?.();
+    await write(own.files, "a");
+    lose = false;
+    await own.sync();
+    expect(asked).toEqual([]);
+    expect(await contents(own.files)).toEqual([[path, "a"]]);
+    own.lock();
+  }, 30_000);
+
+for (const refusedFirst of [false, true])
+  test(`another writer's edit on top of a save whose answer was lost has no base${refusedFirst ? ", though the host refused that save before" : ""}`, async () => {
+    let lose = false;
+    let refuse = false;
+    const { admin, asked, open } = await restartable(async (land) => {
+      if (refuse) throw new NoteError("RATE_LIMITED", 429);
+      const written = await land();
+      if (lose) throw lost();
+      return written;
+    });
+    const own = await open();
+    await write(own.files, "a,b");
+    await own.sync();
+    await write(own.files, "a,b,c");
+    refuse = refusedFirst;
+    if (refuse) await own.sync();
+    refuse = false;
+    lose = true;
+    await own.sync();
+    lose = false;
+    const other = await browser(admin);
+    await write(other.files, "a,b,c,d");
+    await other.sync();
+    await write(own.files, "a,b");
+    await own.sync();
+    expect(asked).toMatchObject([{ base: null, theirs: text("a,b,c,d") }]);
+    const files = await contents(own.files);
+    expect(files.map(([, value]) => value).sort()).toEqual(["a,b", "a,b,c,d"]);
+    own.lock();
+    other.lock();
+  }, 30_000);
+
+test("a save the host refused leaves the base as it was", async () => {
+  let before: (() => Promise<void>) | undefined;
+  const { admin, asked, open } = await restartable(async (land) => {
+    const first = before;
+    before = undefined;
+    await first?.();
+    return land();
+  });
+  const own = await open();
+  await write(own.files, "a,b");
+  await own.sync();
+  const other = await browser(admin);
+  await write(other.files, "a,b,other");
+  await write(own.files, "a,own");
+  before = async () => void (await other.sync());
+  await own.sync();
+  expect(before).toBeUndefined();
+  expect(asked).toMatchObject([{ base: text("a,b") }]);
+  expect(await contents(own.files)).toEqual([[path, "a,other,own"]]);
+  own.lock();
+  other.lock();
+}, 30_000);
+
+for (const [name, result] of [
+  ["an ArrayBuffer", new ArrayBuffer(4)],
+  ["an array", [1, 2]],
+  ["text", "merged"],
+  ["an object", {}],
+  ["nothing", undefined],
+  ["a file no device could read back", new Uint8Array(32_000_001)],
+] as const)
+  test(`a merge that returns ${name} keeps both files`, async () => {
+    // @ts-expect-error A hook in plain JavaScript may return anything.
+    const merge: MergeFile = () => result;
+    const { settle } = await concurrent(merge, {
+      mine: ["a,base"],
+      theirs: ["b,base"],
+    });
+    for (const files of await settle())
+      expect(files.map(([, value]) => value).sort()).toEqual([
+        "a,base",
+        "b,base",
+      ]);
+  }, 20_000);
+
+test("the largest merge a session accepts is one every device can read", async () => {
+  const largest = new Uint8Array(32_000_000).fill(7);
+  const { own, other } = await sessions(() => largest);
+  await own.saveAsset(id, "system.json", text("mine"));
+  await other.saveAsset(id, "system.json", text("theirs"));
+  const received = async (from: typeof own) => {
+    const row = await from.database.items.get(id);
+    if (!row) throw new Error("Missing file");
+    return snapshotRemote({
+      id,
+      revision: row.revision,
+      recordType: "game.flow.note.item",
+      envelope: row.envelope,
+      chunkHashes: row.chunkHashes ?? [],
+      encryptedBlobs: (row.encryptedBlobs ?? []).map(encodeBlob),
+    });
+  };
+  const theirs = await received(other);
+  await own.applyRemote(theirs.remote, theirs.blobs);
+  const merged = await received(own);
+  await other.validateRemote(merged.remote, merged.blobs);
+  expect((await own.openAsset(id)).length).toBe(largest.length);
+  own.lock();
+  other.lock();
+}, 60_000);
+
 const owner = "did:plc:base";
 async function sessions(mergeFile?: MergeFile) {
   const key = await createVaultKey();
@@ -303,7 +519,7 @@ test("two files created under one id at once have no base", async () => {
   other.lock();
 });
 
-test("only a session that merges keeps the base's chunks beside a waiting edit", async () => {
+test("only a session that merges keeps more beside a waiting edit, and no more than it needs", async () => {
   for (const mergeFile of [undefined, union]) {
     const { own } = await sessions(mergeFile);
     await own.saveAsset(id, "system.json", text("base"));
@@ -322,6 +538,28 @@ test("only a session that merges keeps the base's chunks beside a waiting edit",
       chunkHashes: base.chunkHashes,
       ...(mergeFile && { encryptedBlobs: base.encryptedBlobs }),
     });
+    for (let save = 0; save < 40; save++)
+      await own.database.offer([
+        { id, revision: `r${save}`, digest: `d${save}` },
+      ]);
+    const offered = await own.database.outbox.get(id);
+    if (mergeFile) {
+      expect(offered?.offered).toHaveLength(32);
+      expect(offered?.offered?.at(-1)?.digest).toBe("d39");
+    } else expect(offered).toStrictEqual(waiting);
+    if (!mergeFile)
+      expect(Object.keys(waiting ?? {}).sort()).toEqual([
+        "baseCid",
+        "baseRevision",
+        "chunkHashes",
+        "encryptedBlobs",
+        "envelope",
+        "id",
+        "queuedAt",
+        "recordType",
+        "revision",
+        "sequence",
+      ]);
     expect("encryptedBlobs" in (waiting?.baseRevision ?? {})).toBe(
       mergeFile !== undefined,
     );
