@@ -1222,16 +1222,16 @@ describe("the device keeps its own ten minutes, and no search carries over", () 
       expect(prompts.map((prompt) => prompt.linkPage)).toEqual([linkPage]);
     }
     for (const noteHost of [
-      "note.flow.talk",
-      "http://note.flow.talk",
+      "note.flow.industries",
+      "http://note.flow.industries",
       "http://192.168.1.2:3000",
       "file:///tmp/note",
-      "ftp://note.flow.talk",
-      "https://someone@note.flow.talk",
-      "https://someone:secret@note.flow.talk",
-      "https://note.flow.talk/link",
-      "https://note.flow.talk/?code=MPZX-MWBM",
-      "https://note.flow.talk/#passkey=x",
+      "ftp://note.flow.industries",
+      "https://someone@note.flow.industries",
+      "https://someone:secret@note.flow.industries",
+      "https://note.flow.industries/link",
+      "https://note.flow.industries/?code=MPZX-MWBM",
+      "https://note.flow.industries/#passkey=x",
     ]) {
       const { prompts, error, authorized } = await promptFor(noteHost);
       expect([noteHost, error]).toEqual([noteHost, INVALID_NOTE_HOST]);
