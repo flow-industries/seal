@@ -1,6 +1,6 @@
 # @flow-industries/seal
 
-The end-to-end encrypted vault core behind [NOTE](https://note.flow.talk) and PLOT: the encrypted container and journal format, access slots and signed access statements, pins and their provenance, the vault session and its carry rules, the sync transport, and the device client that links a plugin or an agent to a vault.
+The end-to-end encrypted vault core behind [NOTE](https://note.flow.industries) and PLOT: the encrypted container and journal format, access slots and signed access statements, pins and their provenance, the vault session and its carry rules, the sync transport, and the device client that links a plugin or an agent to a vault.
 
 Notes, paths and attachments are encrypted on the device. The vault lives as one encrypted record and its files on the server that hosts the person's AT Protocol account (their PDS). Every client reads it straight from there, with no credentials, since only ciphertext is public; NOTE's server makes the writes for the account. This package holds no UI, editor or renderer: an app supplies those.
 
@@ -45,7 +45,7 @@ if (note) {
 await vault.stop();
 ```
 
-`host` in the options names a NOTE server other than `https://note.flow.talk`. `fetch` hands the device your own HTTP client; it has to reach NOTE, `https://plc.directory` and whichever server hosts the account.
+`host` in the options names a NOTE server other than `https://note.flow.industries`. `fetch` hands the device your own HTTP client; it has to reach NOTE, `https://plc.directory` and whichever server hosts the account.
 
 `sync()` resolves once every save that resolved before the call is on the PDS: when a sync is already running, it waits for one more run after it. If anything stays queued, for example because the PDS refused the run (offline, quota, rate limit), the status listener hears something other than `SYNCED`. It resolves with `{ read, unreadable }`: `read` says whether that sync read the vault from the PDS and applied it, and `unreadable` counts items the vault holds that this device can't read, such as a newer client's. Those are missing from `read()` but weren't deleted. Until one has, `read()` shows only what this device holds locally, which a fresh or offline device may not have filled yet, so don't plan moves or deletions against it.
 

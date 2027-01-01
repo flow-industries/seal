@@ -2,7 +2,7 @@
 
 This file provides guidance to agents working with code in this repository.
 
-`@flow-industries/seal` is the end-to-end encrypted vault core behind NOTE (note.flow.talk) and PLOT (plot.flow.industries): the container and journal format, access slots and signed access statements, pins, the vault session and its carry rules, the sync transport, the client for NOTE's server and the account's own, and the device client. It has no DOM, editor, renderer or UI. Read `README.md` for the security model.
+`@flow-industries/seal` is the end-to-end encrypted vault core behind NOTE (note.flow.industries) and PLOT (plot.flow.industries): the container and journal format, access slots and signed access statements, pins, the vault session and its carry rules, the sync transport, the client for NOTE's server and the account's own, and the device client. It has no DOM, editor, renderer or UI. Read `README.md` for the security model.
 
 ## Layout
 

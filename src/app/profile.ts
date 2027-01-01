@@ -34,7 +34,7 @@ export interface VaultApp {
 
 export const NOTE_APP = {
   name: "NOTE",
-  host: "https://note.flow.talk",
+  host: "https://note.flow.industries",
   collection: "industries.flow.note.vault",
   databasePrefix: "flow-note",
   tokens: { access: "fnd_", refresh: "fndr_", deviceCode: "fndc_" },
